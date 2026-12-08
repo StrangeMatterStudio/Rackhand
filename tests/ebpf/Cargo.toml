@@ -1,0 +1,20 @@
+[package]
+name = "rackhand-ebpf-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "ebpf_tests"
+path = "src/lib.rs"
+
+[dev-dependencies]
+rackhand-probe = { path = "../../crates/rackhand-probe" }
+rackhand-proto = { path = "../../crates/rackhand-proto" }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
+
+[lints]
+workspace = true

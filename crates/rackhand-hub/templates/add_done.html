@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head"><div><h1>{{ shell.title }}</h1></div></div>
+{% for l in lines %}<section class="card"><h2>{{ l.0 }}</h2>
+<pre id="line-{{ loop.index }}"><code>{{ l.1 }}</code></pre>
+<p><button type="button" data-copy="line-{{ loop.index }}" hidden>Copy</button></p></section>
+{% endfor %}
+<p>{{ note }}</p>
+<p><a class="btn" href="{{ back.0 }}">{{ back.1 }}</a></p>
+{% endblock %}
