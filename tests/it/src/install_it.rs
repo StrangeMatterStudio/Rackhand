@@ -366,9 +366,11 @@ mod install {
         let page = add(&hub);
         let row = page.find("<b>web1</b>").map(|at| &page[at..at + page[at..].find("</tr>").unwrap()]);
         assert!(row.is_some_and(|r| r.contains("Enrolled and healthy")), "{page}");
+        // by sshd's own tag: journald files a short-lived session process under the ssh unit only when it reads the
+        // process's cgroup in time, so `-u ssh` can miss a login that happened
         let logins = sh(
             &c,
-            "journalctl --sync; journalctl -u ssh --no-pager | grep -c 'Accepted publickey for rackhand' || true",
+            "journalctl --sync; journalctl -t sshd --no-pager | grep -c 'Accepted publickey for rackhand' || true",
         );
         // every sshd and sudo line whatever unit it is filed under, and what the hub recorded
         let all = sh(&c, "journalctl --no-pager -o short-precise | grep -E 'sshd|sudo' || true");
