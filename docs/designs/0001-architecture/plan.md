@@ -3,7 +3,7 @@
 | | |
 | --- | --- |
 | Design | [design.md](design.md) (Approved 2026-11-18 by Owen Ravelo) |
-| Status | In progress |
+| Status | Final validation run 2026-12-08; the open steps are tracked on the maintainers' task board (D209) |
 | Plan approved by | Owen Ravelo (2026-11-18), including the local lab downloads listed under *Environment and tools* |
 | Branch | `design/0001-architecture` |
 | Run log | [run-log.md](run-log.md) (written by `/design:run`) |
@@ -5287,6 +5287,7 @@ criteria, data formats) need the owner's agreement and a design change-log entry
 | D208 | 2026-12-08 | final validation | dependencies | `cargo deny` failed on advisories published after the last run: RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3 and 5.0.0, AVX-512 backend), RUSTSEC-2026-0649, -0650 and -0659 (`serde_json` 1.0.154), and a yanked `pin-project-lite` 0.2.17. The workspace moved to `ed25519-dalek` 3 (already in the tree through iroh), which drops `curve25519-dalek` 4 and the unused `rand_core` feature; `curve25519-dalek` 5.1.0, `serde_json` 1.0.157 and `pin-project-lite` updated in the lockfile. No code changed; no advisory ignored | the fix is an update, not an exception |
 | D209 | 2026-12-08 | T96, T98, T99, L4 to L9 | what the final validation covers | At the owner's direction (2026-12-08) the run stops building and runs the final validation now. What was left is tracked on the maintainers' task board, one task each: T98's four carried tests (probe settings pushed live, notifiers applied without a restart, counted rules and container-restart incidents across a restart); T99's open gaps (a hub without its key, relay keys and the n0 setting, operator and relay installers, hub release downloads, passkeys and the dashboard certificate, the Windows gaps); T96 (the perf crate has no tests yet, so `ci perf` runs nothing); the live passes L4, L5, L7 and L8 (milestones m3, m4, m6 and m8 have no tests), L6 (the subscription is rationed) and L9 (`--target real` isn't written). Those steps stay `todo` | owner decision |
 | D210 | 2026-12-08 | T99 (task board: passkeys and the dashboard certificate) | 7.7.2's trusted certificate and passkeys | `hub.toml` gains `tls_cert` and `tls_key` (set together; the hub refuses to start if the key doesn't belong to the certificate or the certificate isn't issued for `public_url`'s host) and `public_url` (`https://<name>[:<port>]`, nothing after it). Passkeys are offered, with `public_url`'s host as the relying party, when that host is a name and the certificate is trusted: a provided one, or a reverse proxy listed in `trusted_proxies` (an addition to 7.7.2's two ways). The self-signed certificate is made again when `names` changes (the names are kept beside it in the Vault). `Web::with_passkeys` now fails on a dashboard already shared instead of doing nothing. ACME with a DNS challenge is not built and is listed under Not available yet. Tests seen failing first: `web::tls::tests` (3 of 4; the fourth passed only because the stub accepted any name), `hub_cmd::tests::{hub_toml_takes_a_dashboard_certificate_and_public_url, passkeys_offered_by_hostname_with_a_trusted_certificate, run_refuses_a_provided_certificate_for_another_name}` (3 of 3) and `passkeys_on_a_shared_dashboard_are_refused_not_dropped`; then `-p rackhand-hub -E 'test(web::)'` 143 passed, `-p rackhand -E 'test(hub_cmd::)'` 30 passed | design additions (the proxy route, the three keys, names following the certificate): owner to confirm |
+| D211 | 2026-12-08 | final validation | four tests | Tests that had gone stale or counted the wrong thing, each seen failing in the final validation: `it::install::hub_ssh_test_completes_enrollment` counted logins with `journalctl -u ssh`, which can miss a short-lived session (the unfiltered journal had both), and now counts by sshd's tag, still exactly two; live m1's install fixture read the Access cell as `<dd>managed</dd>`, which T62's Change button ended; `m1::stopped_service_calls_out_and_resolves` checked that no open incident named the unit, which T70's right `file.changed` warning for the test's own unit file broke, and now checks the unit's own incident; `m2::probe_in_lxc_is_bound_to_its_guest` read the binding and guest as the page showed them before the 2026-11-22 restyle. No assertion loosened; the live tests hadn't run in full since 2026-11-21 | test changes only |
 
 ## Follow-ups (out of scope)
 
@@ -5310,18 +5311,18 @@ criteria, data formats) need the owner's agreement and a design change-log entry
 
 | Check | Command | Result | Date |
 | --- | --- | --- | --- |
-| Fast tier | `cargo xtask ci fast` | | |
-| Integration tier | `cargo xtask ci it` | | |
-| Network tier | `cargo xtask ci net` | | |
-| eBPF tier (5.10, 6.1, current Proxmox series) | `cargo xtask ci ebpf` | | |
-| Windows tier | `cargo xtask ci win` | | |
-| Performance tier | `cargo xtask ci perf` | | |
-| Local live tier, every milestone | `cargo xtask ci live --target local --milestone all` | | |
-| Real-lab pass | `cargo xtask ci live --target real --milestone real` | | |
-| Licenses and advisories | `cargo deny check && cargo audit` | | |
-| Reproducible release build | `cargo xtask release repro` | | |
-| Workflow guards | `actionlint && cargo xtask ci-guard` | | |
-| CI on self-hosted runners | `ci.yml` green on the branch head | | |
-| All acceptance tests | every AC row above `done`, or `unverified` with its MV pending | | |
-| Manual verifications | MV1 to MV18 recorded by their listed verifiers | | |
-| Traceability complete | every row in the matrix has a step and a passing test or a recorded MV | | |
+| Fast tier | `cargo xtask ci fast` | 1063 passed, 4 skipped; fmt, clippy, arch-check and deny clean (on f46923e; the live-test changes after it pass fmt and clippy) | 2026-12-08 |
+| Integration tier | `cargo xtask ci it` | 110 of 111; the enrollment test's login count (D211), fixed, then 3 of 3 | 2026-12-08 |
+| Network tier | `cargo xtask ci net` | 6 passed | 2026-12-08 |
+| eBPF tier (5.10, 6.1, current Proxmox series) | `cargo xtask ci ebpf` | 8 passed | 2026-12-08 |
+| Windows tier | `cargo xtask ci win` | passed | 2026-12-08 |
+| Performance tier | `cargo xtask ci perf` | no tests yet: T96 open (D209) | 2026-12-08 |
+| Local live tier, every milestone | `cargo xtask ci live --target local --milestone all` | `lab` 7 of 7, m2 7 of 7, m1 9 of 10 with D211, then its install test 1 of 1 on a fresh install (the earlier record was the old fixture's); `cut_link_backfills_without_stale_incidents` passed, but failed once on `systemd-timesyncd`'s UDP socket read as a new listener (FR-5, task board, owner to decide); m3, m4, m6 and m8 have no tests yet (L4, L5, L7, L8 open, D209); `all` needs a hub reset between `lab` and m1 (task board) | 2026-12-08 |
+| Real-lab pass | `cargo xtask ci live --target real --milestone real` | not run: L9 open, `--target real` not written (D209) | 2026-12-08 |
+| Licenses and advisories | `cargo deny check && cargo audit` | clean, after D208's updates | 2026-12-08 |
+| Reproducible release build | `cargo xtask release repro` | the same hashes from two builds | 2026-12-08 |
+| Workflow guards | `actionlint && cargo xtask ci-guard` | clean; `cargo xtask docs-check` 19 documented commands, 0 failed | 2026-12-08 |
+| CI on self-hosted runners | `ci.yml` green on the branch head | not run: no runner takes this repository's jobs yet (T04, MV1) | 2026-12-08 |
+| All acceptance tests | every AC row above `done`, or `unverified` with its MV pending | the ACs of done steps pass; those of T96, T98's carried tests and L4 to L9 stay open (D209) | 2026-12-08 |
+| Manual verifications | MV1 to MV18 recorded by their listed verifiers | pending with their verifiers | 2026-12-08 |
+| Traceability complete | every row in the matrix has a step and a passing test or a recorded MV | complete except the rows of the open steps (D209) | 2026-12-08 |
