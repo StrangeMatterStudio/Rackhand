@@ -7,6 +7,7 @@
 | Plan approved by | Owen Ravelo (2026-11-18), including the local lab downloads listed under *Environment and tools* |
 | Branch | `design/0001-architecture` |
 | Run log | [run-log.md](run-log.md) (written by `/design:run`) |
+| Pull request | https://github.com/StrangeMatterStudio/Rackhand/pull/2 (draft) |
 
 Step IDs are `T01` to `T99` so they don't clash with the design's spike IDs (`S1` to `S11`, section 17); the live
 passes against the lab are `L1` to `L9` (D107). Each step is one commit named `T<nn>: <title>` or `L<n>: <title>`. Status words: `todo`, `in progress`, `done`, `unverified`, `blocked`.
