@@ -44,8 +44,9 @@ Rackhand already does, and what you should do around it. It follows the threat t
 
 - The dashboard (TCP 8443) and the mesh (UDP 7443) only need to be reachable from your own networks. Don't expose 8443
   to the internet. Probes need no inbound port.
-- The dashboard's certificate is self-signed. Check its fingerprint the first time your browser shows it, and use the
-  same name each time so a changed certificate stands out.
+- By default the dashboard's certificate is self-signed. Check its fingerprint the first time your browser shows it,
+  and use the same name each time so a changed certificate stands out. Better: give the hub a certificate your
+  browsers trust and turn on passkeys (see [install.md](install.md#your-own-certificate-and-passkeys)).
 - If you put a reverse proxy in front of the dashboard, list its address in `trusted_proxies` in `hub.toml`. The hub
   takes the client address from the forwarding header only from those addresses; otherwise sign-in limits would treat
   every user as the proxy.
@@ -109,7 +110,6 @@ telemetry.
 
 ## Not available yet
 
-- A certificate of your own for the dashboard, and passkeys.
-- Setting machine roles (`hub`, `operator`, `relay`, `hypervisor`, `desktop` and the others) from the dashboard, which
-  the risk rules and the hub-host rule above depend on.
+- A certificate obtained by the hub itself (ACME with a DNS challenge); provide one from your own tooling instead.
+- Changing a machine's role after it was added (add it again with the right role).
 - Relay keys on the hub, so private relays can't be used yet.

@@ -32,6 +32,12 @@ pub struct HubConfig {
     /// The hub's own relays, in order (7.3.10): joins hand them to probes, and they carry tunnels to remote-mode probes.
     #[serde(default)]
     pub relays: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_url: Option<String>,
 }
 
 impl HubConfig {
@@ -45,12 +51,19 @@ impl HubConfig {
             trusted_proxies: Vec::new(),
             names: vec!["localhost".into()],
             relays: Vec::new(),
+            tls_cert: None,
+            tls_key: None,
+            public_url: None,
         }
     }
 
     pub fn load(path: &Path) -> Result<HubConfig, String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+        let config: HubConfig = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if config.tls_cert.is_some() != config.tls_key.is_some() {
+            return Err(format!("{}: tls_cert and tls_key go together: set both or neither", path.display()));
+        }
+        Ok(config)
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -165,6 +178,57 @@ impl ProbeDirectory for MachinesDirectory {
     }
 }
 
+/// The site passkeys are offered for (7.7.2), as the WebAuthn relying party id and origin: `public_url`'s host and
+/// origin, when that host is a name and the browser trusts the certificate it sees (a provided one, or a trusted
+/// reverse proxy's). On the hub's own self-signed certificate, or reached by address, the dashboard offers TOTP only.
+pub fn passkey_site(config: &HubConfig) -> Result<Option<(String, String)>, String> {
+    let Some((host, origin)) = public_site(config)? else { return Ok(None) };
+    let by_name = !host.starts_with('[') && host.parse::<std::net::IpAddr>().is_err();
+    let trusted = config.tls_cert.is_some() || !config.trusted_proxies.is_empty();
+    Ok((by_name && trusted).then_some((host, origin)))
+}
+
+/// `public_url` as its host (in lower case, an IPv6 address in brackets) and origin: `https://`, a host and an
+/// optional port, and nothing after them.
+fn public_site(config: &HubConfig) -> Result<Option<(String, String)>, String> {
+    let Some(url) = config.public_url.as_deref() else { return Ok(None) };
+    let bad = || format!("public_url {url:?} must be https://<name>[:<port>], with nothing after it");
+    let rest = url.strip_prefix("https://").ok_or_else(bad)?;
+    let authority = rest.strip_suffix('/').unwrap_or(rest).to_ascii_lowercase();
+    if authority.is_empty() || authority.contains(['/', '?', '#', '@']) {
+        return Err(bad());
+    }
+    let (host, port) = match authority.rfind(':') {
+        Some(i) if !authority[i..].contains(']') => (&authority[..i], Some(&authority[i + 1..])),
+        _ => (authority.as_str(), None),
+    };
+    if port.is_some_and(|p| p.parse::<u16>().is_err()) {
+        return Err(bad());
+    }
+    let valid = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        Some(ip) => ip.parse::<std::net::Ipv6Addr>().is_ok(),
+        None => !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'),
+    };
+    if !valid {
+        return Err(bad());
+    }
+    Ok(Some((host.to_string(), format!("https://{authority}"))))
+}
+
+/// The dashboard's certificate and key (7.7.2): the files `tls_cert` and `tls_key` name, checked against each other and
+/// against `public_url`'s host, or else the hub's own self-signed certificate for `names`.
+async fn dashboard_certificate(config: &HubConfig, vault: &Vault) -> Result<(String, String), String> {
+    match (&config.tls_cert, &config.tls_key) {
+        (Some(cert), Some(key)) => {
+            let host =
+                public_site(config)?.map(|(host, _)| host.trim_start_matches('[').trim_end_matches(']').to_string());
+            rackhand_hub::web::tls::provided(cert, key, host.as_deref()).map_err(|e| e.to_string())
+        }
+        (None, None) => rackhand_hub::web::tls::load_or_create(vault, &config.names).await.map_err(|e| e.to_string()),
+        _ => Err("tls_cert and tls_key go together: set both or neither".into()),
+    }
+}
+
 /// `addr` or `addr/prefix`, as `trusted_proxies` lists them.
 fn cidr(text: &str) -> Option<(std::net::IpAddr, u8)> {
     let (addr, prefix) = text.split_once('/').unwrap_or((text, ""));
@@ -191,6 +255,17 @@ pub async fn run(config: &HubConfig) -> Result<(), String> {
     let recovery = recovery_code(&key);
     let db = Arc::new(Db::open(&config.db_path()).map_err(|e| format!("{}: {e}", config.db_path().display()))?);
     let vault = Arc::new(Vault::new(key, db.clone()));
+    // the dashboard's certificate and where passkeys apply (7.7.2), settled first so a wrong one stops the hub here
+    let site = passkey_site(config)?;
+    match &site {
+        Some((rp_id, _)) => tracing::info!(rp_id, "passkeys offered"),
+        None if config.public_url.is_some() => tracing::warn!(
+            "public_url is set, but passkeys need a host name and a certificate browsers trust (tls_cert, or a              reverse proxy in trusted_proxies); the dashboard offers TOTP only"
+        ),
+        None => {}
+    }
+    let (cert, key_pem) = dashboard_certificate(config, &vault).await?;
+    let dashboard_tls = rackhand_hub::web::tls::server_config(&cert, &key_pem).map_err(|e| e.to_string())?;
     let setup_hash: [u8; 32] =
         secret(&vault, "setup_code_hash")?.try_into().map_err(|_| "setup_code_hash is malformed")?;
     let csrf_key: [u8; 32] = secret(&vault, "csrf_key")?.try_into().map_err(|_| "csrf_key is malformed")?;
@@ -363,7 +438,12 @@ pub async fn run(config: &HubConfig) -> Result<(), String> {
     let relay_lists = Arc::new(std::sync::Mutex::new(rackhand_hub::peers::relay_lists::RelayLists::new(
         rackhand_hub::library::config::hub(&db).map(|c| c.relay_list_urls).unwrap_or_default(),
     )));
-    let web = rackhand_hub::web::Web::new(db.clone(), vault.clone(), audit.clone(), recovery, web_config)
+    let web = rackhand_hub::web::Web::new(db.clone(), vault.clone(), audit.clone(), recovery, web_config);
+    let web = match &site {
+        Some((rp_id, origin)) => web.with_passkeys(rp_id, origin)?,
+        None => web,
+    };
+    let web = web
         .with_ticket(ticket)
         .with_release_dir(config.data_dir.join("release"))
         .with_bindings(bindings.clone())
@@ -549,13 +629,10 @@ pub async fn run(config: &HubConfig) -> Result<(), String> {
         .with_bindings(bindings)
         .spawn();
     // the dashboard over TLS
-    let (cert, key_pem) =
-        rackhand_hub::web::tls::load_or_create(&vault, &config.names).await.map_err(|e| e.to_string())?;
-    let tls = rackhand_hub::web::tls::server_config(&cert, &key_pem).map_err(|e| e.to_string())?;
     let listener = tokio::net::TcpListener::bind(config.web).await.map_err(|e| format!("{}: {e}", config.web))?;
     tracing::info!(web = %config.web, quic = %config.quic, "hub running");
     tokio::select! {
-        () = rackhand_hub::web::tls::serve(listener, web.router(), tls) => {}
+        () = rackhand_hub::web::tls::serve(listener, web.router(), dashboard_tls) => {}
         _ = tokio::signal::ctrl_c() => {}
     }
     // on shutdown, staged reports go into chunk rows (7.3.2)

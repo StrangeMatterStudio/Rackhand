@@ -268,6 +268,84 @@ fn hub_addrs_from_endpoint_and_names() {
     );
 }
 
+#[test]
+fn hub_toml_takes_a_dashboard_certificate_and_public_url() {
+    let dir = temp("tls-keys");
+    let defaults = HubConfig::defaults(&dir.join("etc"), &dir.join("lib"));
+    let text = toml::to_string(&defaults).unwrap();
+    assert!(!text.contains("tls_cert") && !text.contains("public_url"), "unset keys aren't written: {text}");
+    let path = dir.join("hub.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "{text}tls_cert = \"/etc/rackhand/dashboard.crt\"\ntls_key = \"/etc/rackhand/dashboard.key\"\n\
+             public_url = \"https://rackhand.home.example:8443\"\n"
+        ),
+    )
+    .unwrap();
+    let config = HubConfig::load(&path).unwrap();
+    assert_eq!(config.tls_cert.as_deref(), Some(Path::new("/etc/rackhand/dashboard.crt")));
+    assert_eq!(config.tls_key.as_deref(), Some(Path::new("/etc/rackhand/dashboard.key")));
+    assert_eq!(config.public_url.as_deref(), Some("https://rackhand.home.example:8443"));
+    std::fs::write(&path, format!("{text}tls_cert = \"/etc/rackhand/dashboard.crt\"\n")).unwrap();
+    let err = HubConfig::load(&path).unwrap_err();
+    assert!(err.contains("tls_cert") && err.contains("tls_key"), "the two go together: {err}");
+}
+
+#[test]
+fn passkeys_offered_by_hostname_with_a_trusted_certificate() {
+    let dir = temp("passkey-site");
+    let base = HubConfig::defaults(&dir.join("etc"), &dir.join("lib"));
+    let with = |url: &str, cert: bool, proxy: bool| HubConfig {
+        public_url: Some(url.to_string()),
+        tls_cert: cert.then(|| PathBuf::from("/etc/rackhand/dashboard.crt")),
+        tls_key: cert.then(|| PathBuf::from("/etc/rackhand/dashboard.key")),
+        trusted_proxies: if proxy { vec!["192.0.2.1".into()] } else { Vec::new() },
+        ..base.clone()
+    };
+    assert_eq!(passkey_site(&base).unwrap(), None, "the default: self-signed, TOTP only");
+    assert_eq!(
+        passkey_site(&with("https://rackhand.home.example:8443", true, false)).unwrap(),
+        Some(("rackhand.home.example".to_string(), "https://rackhand.home.example:8443".to_string())),
+        "a hostname and a provided certificate"
+    );
+    assert_eq!(
+        passkey_site(&with("https://Rackhand.Home.Example/", false, true)).unwrap(),
+        Some(("rackhand.home.example".to_string(), "https://rackhand.home.example".to_string())),
+        "behind a trusted reverse proxy on 443; the name in lower case, no trailing slash"
+    );
+    assert_eq!(
+        passkey_site(&with("https://rackhand.home.example:8443", false, false)).unwrap(),
+        None,
+        "the hub's own self-signed certificate: browsers refuse passkeys"
+    );
+    assert_eq!(passkey_site(&with("https://192.0.2.10:8443", true, false)).unwrap(), None, "an address, not a name");
+    assert_eq!(passkey_site(&with("https://[2001:db8::5]:8443", true, false)).unwrap(), None);
+    for bad in ["http://rackhand.home.example", "rackhand.home.example", "https://rackhand.home.example/x", "https://"]
+    {
+        assert!(passkey_site(&with(bad, true, false)).is_err(), "{bad} is refused");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_refuses_a_provided_certificate_for_another_name() {
+    let dir = temp("tls-other-name");
+    let (etc, data) = (dir.join("etc"), dir.join("lib"));
+    let made = init(&etc, &data).await.unwrap();
+    let (cert, key) = rackhand_hub::web::tls::generate(&["other.home.example".to_string()]).unwrap();
+    std::fs::write(etc.join("dashboard.crt"), cert).unwrap();
+    std::fs::write(etc.join("dashboard.key"), key).unwrap();
+    let config = HubConfig {
+        tls_cert: Some(etc.join("dashboard.crt")),
+        tls_key: Some(etc.join("dashboard.key")),
+        public_url: Some("https://rackhand.home.example:8443".into()),
+        ..HubConfig::load(&made.config).unwrap()
+    };
+    assert!(std::env::var_os("CREDENTIALS_DIRECTORY").is_none());
+    let err = tokio::time::timeout(Duration::from_secs(30), run(&config)).await.expect("refused at start").unwrap_err();
+    assert!(err.contains("rackhand.home.example"), "the error names the expected name: {err}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn probe_welcome_from_settings() {
     use rackhand_hub::library::config::{HUB, parse_hub, put};

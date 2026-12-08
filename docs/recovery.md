@@ -67,7 +67,8 @@ hub's address if you can.
    the database, sets the owners, installs the units and starts the hub. It prints "This machine had a hub already"
    instead of new codes.
 4. Put back what you had changed in `hub.toml`: `relays`, `names` and `trusted_proxies` are back to their defaults
-   after a restore. Restart the hub.
+   after a restore, and `tls_cert`, `tls_key` and `public_url` are unset (copy the certificate files too). Restart
+   the hub.
 5. Sign in with your old accounts. Check the Overview: machines should report again within a minute or two.
 
 ## If the master key file is lost

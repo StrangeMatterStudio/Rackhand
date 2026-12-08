@@ -222,3 +222,13 @@ async fn register_and_assert_with_software_authenticator() {
         .unwrap();
     assert!(!stored.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passkeys_on_a_shared_dashboard_are_refused_not_dropped() {
+    let _app = app_with("passkey-shared", |web| {
+        let shared = web.clone();
+        assert!(web.with_passkeys(RP_ID, ORIGIN).is_err(), "a dashboard already shared can't take passkeys quietly");
+        shared
+    })
+    .await;
+}

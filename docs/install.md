@@ -110,11 +110,43 @@ The keys of `hub.toml`, with the values `rackhand hub init` writes:
 | `data_dir` | `/var/lib/rackhand` | Database, backups, release files |
 | `master_key`, `node_key` | `/etc/rackhand/master.key`, `/etc/rackhand/node.key` | Key paths |
 | `trusted_proxies` | empty | Reverse proxies whose forwarding header the hub believes (see [hardening.md](hardening.md)) |
-| `names` | `["localhost"]` | Names the dashboard's self-signed certificate is made for, on the hub's first start (the certificate is then kept) |
+| `names` | `["localhost"]` | Names the dashboard's self-signed certificate is made for. The certificate is kept until the names change; then the hub makes a new one at its next start |
 | `relays` | empty | The hub's own relays, in order (see [relays.md](relays.md)) |
+| `tls_cert`, `tls_key` | not written | A certificate and its key (PEM files) for the dashboard, in place of the self-signed one. Set both or neither |
+| `public_url` | not written | The address people open the dashboard at, such as `https://rackhand.home.example:8443`; turns on passkeys (below) |
 
 Unknown keys are refused. Restart the hub after editing the file (`systemctl restart rackhand-hub`). Everything else
 is set in the dashboard.
+
+## Your own certificate and passkeys
+
+With its self-signed certificate the hub offers TOTP as the second factor. Browsers only allow passkeys on a site
+whose certificate they trust, reached by a name rather than an address, so the hub offers passkeys when `hub.toml`
+names the address people use (`public_url`) and the dashboard has a trusted certificate, in one of two ways:
+
+- **A certificate you provide.** Get one for the hub's name from your own tooling (for example a DNS-challenge ACME
+  client, or your own CA if every browser trusts it), and point `tls_cert` (the certificate, then any intermediates)
+  and `tls_key` (its private key) at the files. The hub's user must be able to read them:
+
+  ```sh
+  sudo install -m 0640 -g rackhand-hub dashboard.crt dashboard.key /etc/rackhand/
+  ```
+
+  ```toml
+  tls_cert = "/etc/rackhand/dashboard.crt"
+  tls_key = "/etc/rackhand/dashboard.key"
+  public_url = "https://rackhand.home.example:8443"
+  ```
+
+  The hub refuses to start if the key doesn't belong to the certificate, or if the certificate isn't issued for the
+  name in `public_url`. It reads the files when it starts, so restart it after renewing them (a renewal hook can run
+  `systemctl restart rackhand-hub`).
+- **A reverse proxy** that terminates TLS with a trusted certificate. List the proxy's address in `trusted_proxies`
+  and set `public_url` to the address the proxy serves, such as `https://rackhand.home.example`.
+
+`public_url` must be `https://<name>` with an optional port and nothing after it. With an IP address, or with neither
+a provided certificate nor a proxy, the hub keeps to TOTP and says so in its log. Passkeys then appear on the Account
+page, where each person adds theirs; a passkey is used in place of the TOTP code at sign-in and for step-up.
 
 Logs go to the journal: `journalctl -u rackhand-hub`.
 
@@ -176,6 +208,6 @@ The maintainers' signing procedure is in [maintainers/signing.md](maintainers/si
 
 - The hub doesn't download new releases by itself. The offline install commands on the Add page, and probe updates,
   use release files placed in `/var/lib/rackhand/release`.
-- The dashboard always uses its own self-signed certificate. A certificate you provide, and passkeys (which need a
-  certificate the browser trusts), are not available yet.
+- The hub doesn't obtain a trusted certificate by itself (ACME with a DNS challenge). Provide one as above.
+- First run sets up TOTP; passkeys are added afterwards on the Account page.
 - There are no deb, rpm or apk packages and no Docker image.

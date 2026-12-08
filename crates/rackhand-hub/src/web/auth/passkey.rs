@@ -53,9 +53,9 @@ impl Web {
     /// is built.
     pub fn with_passkeys(mut self, rp_id: &str, origin: &str) -> Result<Web, String> {
         let passkeys = Passkeys::new(rp_id, origin)?;
-        if let Some(inner) = std::sync::Arc::get_mut(&mut self.0) {
-            inner.passkeys = Some(passkeys);
-        }
+        let inner = std::sync::Arc::get_mut(&mut self.0)
+            .ok_or("passkeys are set as the dashboard is built, before anything shares it")?;
+        inner.passkeys = Some(passkeys);
         Ok(self)
     }
 
