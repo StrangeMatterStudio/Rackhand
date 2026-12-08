@@ -391,7 +391,8 @@ fn probe_in_lxc_is_bound_to_its_guest() {
     let id = machine_id(&dash, "ct-test").unwrap();
     let binding = |dash: &Dash| {
         let page = unescape(&dash.get(&format!("/machines/{id}")).1);
-        let state = page.split("Guest binding: ").nth(1).and_then(|r| r.split('.').next()).map(str::to_string);
+        let state =
+            page.split("<dt>Guest binding</dt><dd>").nth(1).and_then(|r| r.split('<').next()).map(str::to_string);
         (state, page)
     };
     assert!(
@@ -401,13 +402,18 @@ fn probe_in_lxc_is_bound_to_its_guest() {
         "ct-test proposed as its guest: {}",
         binding(&dash).1
     );
-    // the guest's reference is JSON in an attribute: read it escaped, then unescape it
-    let raw = dash.get(&format!("/machines/{id}")).1;
-    let guest = unescape(&field(&raw, "guest").expect("the proposed guest"));
-    assert!(guest.contains("pve9") && guest.contains("100"), "LXC 100 on pve9: {guest}");
-    if binding(&dash).0.as_deref() == Some("confirmed") {
+    let (state, page) = binding(&dash);
+    assert!(page.contains("<dt>Proxmox guest</dt><dd>pve9 lxc vmid 100"), "LXC 100 on pve9: {page}");
+    if state.as_deref() == Some("confirmed") {
         return; // confirmed by an earlier run on this hub
     }
+    // the guest's Confirm link opens a dialog whose form carries the guest's reference (JSON in an attribute: read it
+    // escaped, then unescape it)
+    let raw = dash.get(&format!("/machines/{id}")).1;
+    let link = raw.split("?confirm=guest:").nth(1).and_then(|r| r.split('"').next()).expect("a Confirm link");
+    let dialog = dash.get(&format!("/machines/{id}?confirm=guest:{link}")).1;
+    let guest = unescape(&field(&dialog, "guest").expect("the proposed guest"));
+    assert!(guest.contains("pve9") && guest.contains("100"), "LXC 100 on pve9: {guest}");
     // confirming a binding asks for a fresh step-up
     dash.step_up();
     let (code, said) =
