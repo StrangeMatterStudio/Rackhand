@@ -466,7 +466,8 @@ pub fn ensure_target(dash: &Dash, token: &str) -> String {
         "target stayed pending: the hub's SSH test didn't pass (the Add page says why)"
     );
     let (_, page) = dash.get(&format!("/machines/{id}"));
-    let access = if page.contains("<dt>Access</dt><dd>managed</dd>") { "managed" } else { "other" };
+    // the level is the cell's first word; an enrolled machine's cell also offers the change (T62)
+    let access = if page.contains("<dt>Access</dt><dd>managed") { "managed" } else { "other" };
     let never = f64::INFINITY;
     let record = format!(
         "machine={id}\nvitals_s={}\nservices_s={}\nupdates_s={}\naccess={access}\n",

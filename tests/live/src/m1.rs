@@ -151,7 +151,9 @@ fn stopped_service_calls_out_and_resolves() {
         "no resolution within 120 s of the unit running again"
     );
     println!("resolution {} s after the unit recovered", since(start));
-    assert!(!open_incidents(&dash).iter().any(|i| i.title.contains(UNIT)), "the incident is still open");
+    // the unit's own incident; writing its file opens a `file.changed` warning (T70), which is right and stays
+    let stopped = |i: &hub::Open| i.title == format!("{UNIT} not active");
+    assert!(!open_incidents(&dash).iter().any(stopped), "the incident is still open: {:?}", open_incidents(&dash));
     println!("notifier {HOOK_NAME} got {} posts in this test", hook_posts().len() - before);
 }
 
