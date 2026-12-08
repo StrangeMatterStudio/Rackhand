@@ -207,3 +207,6 @@ the background while T01 was written, since T01 needs only Rust.
 | 2026-11-25 | the fast tier on a quiet machine at `76b2228`: 1022 passed, 4 skipped. T98 (1/n): retention rules for every table of 7.4.1 (D205) |
 | 2026-11-25 | T98 (2/n): the shared 100 MB budget for job output and transcripts, oldest first, enforced when a job ends and hourly |
 | 2026-11-25 | T98 (3/n): every 7.8.1 setting a key of config/hub.toml with its default and range, applied where used; approval expiry 24 h; ProbeConfig.series_cap (D206, D207); fast tier 1055 passed |
+| 2026-12-08 | Docker build caches pruned (about 21 GB) and the run's own stopped test containers removed; containers and volumes of other projects untouched |
+| 2026-12-08 | The owner directs the final validation now, with what is left tracked on the maintainers' task board (D209). The first attempt stopped at `cargo deny`: new advisories, fixed by updating (D208); `ci-guard`, `actionlint` and `docs-check` (19 documented commands, 0 failed) passed in it |
+| 2026-12-08 | With D208's updates: `cargo xtask ci fast` 1055 passed, 4 skipped (fmt, clippy, arch-check and cargo deny clean); `cargo deny check && cargo audit` clean; `actionlint && cargo xtask ci-guard` clean |
