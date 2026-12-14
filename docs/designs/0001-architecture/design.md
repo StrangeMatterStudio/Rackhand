@@ -1453,11 +1453,17 @@ apply.
 | `auth.keys_changed` (any `authorized_keys`) | critical |
 | `file.changed` for sudoers, sshd_config, PAM, `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/rackhand/commands.json`, `/etc/rackhand-probe/probe.toml` | critical |
 | `file.changed` for other listed files | warning |
-| `port.new_listener` | warning |
+| `port.new_listener` (UDP, owned by a known time or network client: `systemd-timesyncd`, `chronyd`, `ntpd`, `dhclient`, `dhcpcd`, `NetworkManager`, `systemd-networkd` or `systemd-resolved` at its system path) | info |
+| `port.new_listener` (other) | warning |
 | `auth.login_new_source` | warning |
 | `auth.failed_burst` (over 20 failures in 5 min) | warning |
 | `auth.root_login` | warning |
 | `conn.new_destination` | info, or warning per 7.6.5 |
+
+**Logged, not raised.** Every event is kept, including the ones recorded at info; a warning or critical marks behaviour
+outside the machine's usual pattern (D212). A UDP socket a known time or network client opens for its queries looks like a
+listener to the kernel, so it is recorded at info. The client is matched on the full path of its executable, so a copy
+elsewhere, the same program over TCP, or any other UDP server stays a warning.
 
 **Exemptions.** Executables named `memfd:*` whose parent is `runc`, `crun`, `containerd-shim*` or `conmon` (container
 runtime internals). During a patch job, `file.changed` for files owned by a package the job upgraded (checked with
@@ -2412,3 +2418,4 @@ None.
 | 2026-11-25 | 7.3.2, 7.3.3 (D197, D198): the probe asks the helper for the capture at start and every 5 minutes (new maps replace old ones; the Hello's capability is the one at start); with it, the tables are still read as without it (so connections from before the capture and long-lived ones are reported as sampled sockets) and the capture adds every connect and send, counted, and every start from a temporary directory as an event at once (no parent), while the helper's scan still gives starts by a relative path; release and lab probes embed the program and a release refuses a Linux probe without it; T68, owner to confirm | Implementation (T68) | Implementation run |
 | 2026-11-25 | 7.8.1 (D206, D207): every row is a key of `config/hub.toml` with its default and range (the check interval, patch windows and ports stay per item), refused out of range on save and applied where used; the probe's interval, tuples and series cap reach probes at connect (a restart applies them); approval expiry is 24 h everywhere; the peer silent warning follows 3 summary intervals; `ProbeConfig` gains `series_cap`; T98, owner to confirm | Implementation (T98) | Implementation run |
 | 2026-12-08 | 7.7.2 and 7.8.1 (D210): `hub.toml` names a provided dashboard certificate (`tls_cert`, `tls_key`) and the address people use (`public_url`); passkeys are offered for that host when it is a name and the certificate is trusted, provided or served by a reverse proxy in `trusted_proxies`; the self-signed certificate follows `names`; ACME with a DNS challenge waits, owner to confirm | Implementation (task board: passkeys and the dashboard certificate) | Implementation run |
+| 2026-12-14 | 7.6.6 (D212): `port.new_listener` for a UDP socket owned by a known time or network client, matched on its full executable path, is recorded at info instead of warning; every event is still kept, and anything else that listens stays a warning | Final validation: `systemd-timesyncd` raised a warning after a network cut (TOOLS-590) | Owen |

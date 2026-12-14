@@ -24,6 +24,31 @@ pub fn critical_file(path: &str) -> bool {
         || (path.starts_with("/etc/security/") && path.ends_with(".conf"))
 }
 
+/// The time and network clients whose UDP sockets are logged as info, not raised (D212, TOOLS-590): each opens an
+/// unconnected socket for its queries that looks like a listener to the kernel. Matched on the full path of the
+/// executable, so a copy of one of them somewhere else is still a warning.
+pub const KNOWN_UDP_CLIENTS: [&str; 14] = [
+    "/usr/lib/systemd/systemd-timesyncd",
+    "/lib/systemd/systemd-timesyncd",
+    "/usr/sbin/chronyd",
+    "/sbin/chronyd",
+    "/usr/sbin/ntpd",
+    "/sbin/ntpd",
+    "/usr/sbin/dhclient",
+    "/sbin/dhclient",
+    "/usr/lib/systemd/systemd-networkd",
+    "/lib/systemd/systemd-networkd",
+    "/usr/lib/systemd/systemd-resolved",
+    "/lib/systemd/systemd-resolved",
+    "/usr/sbin/dhcpcd",
+    "/usr/sbin/NetworkManager",
+];
+
+/// Whether `exe` is one of [`KNOWN_UDP_CLIENTS`].
+pub fn known_udp_client(exe: &str) -> bool {
+    KNOWN_UDP_CLIENTS.contains(&exe)
+}
+
 /// The groups a user can be added to that give administrative rights.
 fn admin_group(group: &str) -> bool {
     matches!(group, "sudo" | "wheel" | "admin" | "root" | "Administrators")
@@ -43,7 +68,14 @@ pub fn severity(kind: &str, fields: &BTreeMap<String, String>) -> Option<Severit
                 Severity::Critical
             }
         }
-        "port.new_listener" => Severity::Warning,
+        // a known time or network client's UDP socket is only logged (D212); anything else that listens is a warning
+        "port.new_listener" => {
+            if field("proto") == "udp" && known_udp_client(field("exe")) {
+                Severity::Info
+            } else {
+                Severity::Warning
+            }
+        }
         "conn.overflow" | "series_cap_reached" | "auth.login" | "auth.failed" => Severity::Info,
         "helper_version_mismatch" | "update_refused" => Severity::Warning,
         "update_unreachable" => Severity::Info,
@@ -176,6 +208,31 @@ mod tests {
             ("file.changed", f(&[("path", "/etc/crontab")]), Some(Warning)),
             ("file.changed", f(&[("path", "/usr/bin/sudo")]), Some(Warning)),
             ("port.new_listener", f(&[("port", "4444")]), Some(Warning)),
+            // a time or network client's UDP socket is logged as info (D212); the same exe over TCP, a copy of it
+            // elsewhere, another UDP program or an unknown owner is still a warning
+            (
+                "port.new_listener",
+                f(&[("port", "50629"), ("proto", "udp"), ("exe", "/usr/lib/systemd/systemd-timesyncd")]),
+                Some(Info),
+            ),
+            ("port.new_listener", f(&[("port", "68"), ("proto", "udp"), ("exe", "/sbin/dhclient")]), Some(Info)),
+            ("port.new_listener", f(&[("port", "323"), ("proto", "udp"), ("exe", "/usr/sbin/chronyd")]), Some(Info)),
+            (
+                "port.new_listener",
+                f(&[("port", "53"), ("proto", "tcp"), ("exe", "/usr/lib/systemd/systemd-resolved")]),
+                Some(Warning),
+            ),
+            (
+                "port.new_listener",
+                f(&[("port", "50630"), ("proto", "udp"), ("exe", "/tmp/systemd-timesyncd")]),
+                Some(Warning),
+            ),
+            (
+                "port.new_listener",
+                f(&[("port", "51820"), ("proto", "udp"), ("exe", "/usr/bin/wireguard-go")]),
+                Some(Warning),
+            ),
+            ("port.new_listener", f(&[("port", "50631"), ("proto", "udp")]), Some(Warning)),
             // a probe that can't reach the release URL stays on its version (E65); one the helper refused to update is a warning
             ("update_unreachable", f(&[("version", "0.1.1")]), Some(Info)),
             ("update_refused", f(&[("detail", "bad_signature")]), Some(Warning)),
