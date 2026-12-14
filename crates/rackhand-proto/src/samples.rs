@@ -405,7 +405,10 @@ pub fn all() -> Vec<(&'static str, Vec<u8>, Decode)> {
                 msg: Some(ho::Msg::Cancel(op::JobCancel { job_id: id(5), reason: "incident resolved".into() })),
             },
         ),
-        entry("tunnel_open", tunnel::TunnelOpen { target: id(2), port: 22, purpose: "ssh".into() }),
+        entry(
+            "tunnel_open",
+            tunnel::TunnelOpen { target: id(2), port: 22, purpose: "ssh".into(), version: ver("0.1.0") },
+        ),
         entry(
             "tunnel_reply",
             tunnel::TunnelReply {
@@ -422,6 +425,7 @@ pub fn all() -> Vec<(&'static str, Vec<u8>, Decode)> {
                 chunk_size: 1 << 20,
                 target: id(2),
                 dest: "/var/lib/rackhand-run/incoming/backup.tar".into(),
+                version: ver("0.1.0"),
             },
         ),
         entry("xfer_resume", tunnel::XferResume { next_chunk: 17 }),

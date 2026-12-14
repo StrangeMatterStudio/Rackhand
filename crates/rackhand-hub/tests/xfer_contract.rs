@@ -188,6 +188,7 @@ fn offer_of(data: &[u8], dest: &str) -> XferOffer {
         chunk_size: CHUNK as u32,
         target: MACHINE.to_vec(),
         dest: dest.into(),
+        version: None,
     }
 }
 

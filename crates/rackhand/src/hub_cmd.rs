@@ -484,6 +484,8 @@ pub async fn run(config: &HubConfig) -> Result<(), String> {
     let endpoint = rackhand_net::endpoint::bind(node_key, &endpoint_config).await.map_err(|e| e.to_string())?;
     network.bind(endpoint.clone());
     let tunnels = rackhand_hub::peers::tunnel::Tunnels::new(db.clone(), audit.clone(), network);
+    // the CLI's tunnels, transfers and MCP sessions carry its version, which the hub checks as a probe's (D213)
+    tunnels.require_versions(rackhand_hub::version::rule(crate::VERSION));
     // transfers: a device's files and streams go to a machine, a peer's backup is kept here (7.3.11, D58)
     let devices =
         Arc::new(rackhand_hub::peers::xfer_machine::MachineOpener::new(db.clone(), audit.clone(), executor.clone()));
@@ -498,6 +500,7 @@ pub async fn run(config: &HubConfig) -> Result<(), String> {
         Arc::new(kept),
         devices,
     )));
+    xfer.require_versions(db.clone(), rackhand_hub::version::rule(crate::VERSION));
     let (ep, quic) = (endpoint.clone(), config.clone());
     let addrs: joins::HubAddrs = Arc::new(move || hub_addrs(&quic, &ep.addr().ip_addrs().copied().collect::<Vec<_>>()));
     let id_hex: String = endpoint.id().as_bytes().iter().map(|b| format!("{b:02x}")).collect();
@@ -537,7 +540,8 @@ pub async fn run(config: &HubConfig) -> Result<(), String> {
     let observations = Arc::new(crate::observations::FromIngest(ingest.clone()));
     let mcp = rackhand_hub::mcp::Mcp::new(db.clone(), audit.clone(), observations)
         .with_actions(actions)
-        .with_library(library);
+        .with_library(library)
+        .with_client_versions(rackhand_hub::version::rule(crate::VERSION));
     let router = rackhand_net::router::Router::new(endpoint.clone(), registry.clone())
         .route(rackhand_proto::alpn::PROBE, probe_server.handler())
         .route(rackhand_proto::alpn::MCP, mcp.handler())

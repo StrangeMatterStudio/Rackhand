@@ -9,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::config::{self, Dirs};
-use crate::net::{dial, open_tunnel};
+use crate::net::{VERSION, dial, open_tunnel, unsupported};
 
 /// `connect <site>/<machine> <port>`: standard input and output are the tunnel, for SSH's `ProxyCommand`.
 pub async fn connect(
@@ -93,8 +93,9 @@ pub async fn send(dirs: &Dirs, path: &Path, target: &str, allow_relay: bool) -> 
         }
     })
     .await;
+    let result = result.map_err(|e| unsupported(&link.conn).unwrap_or_else(|| e.to_string()));
     link.conn.close(0u32.into(), b"done");
-    result.map_err(|e| e.to_string())
+    result
 }
 
 /// `mcp --hub <site>`: a stdio MCP server whose other end is the hub's (7.3.6). The key is a personal MCP key from the
@@ -108,18 +109,19 @@ pub async fn mcp(
 ) -> Result<(), String> {
     let link = dial(dirs, site, rackhand_proto::alpn::MCP).await?;
     let (mut send, recv) = link.conn.open_bi().await.map_err(|e| e.to_string())?;
-    let auth = serde_line(key);
+    let auth = auth_line(key, VERSION);
     send.write_all(auth.as_bytes()).await.map_err(|e| e.to_string())?;
     splice(input, output, send, recv).await;
     link.conn.close(0u32.into(), b"done");
     Ok(())
 }
 
-/// The first line of an MCP session: `{"auth": "<key>"}`.
-fn serde_line(key: &str) -> String {
-    let escaped: String =
-        key.chars().flat_map(|c| if c == '"' || c == '\\' { vec!['\\', c] } else { vec![c] }).collect();
-    format!("{{\"auth\": \"{escaped}\"}}\n")
+/// The first line of an MCP session: `{"auth": "<key>", "version": "<this CLI's version>"}` (D213).
+fn auth_line(key: &str, version: &str) -> String {
+    let escape = |s: &str| -> String {
+        s.chars().flat_map(|c| if c == '"' || c == '\\' { vec!['\\', c] } else { vec![c] }).collect()
+    };
+    format!("{{\"auth\": \"{}\", \"version\": \"{}\"}}\n", escape(key), escape(version))
 }
 
 /// `status`: each hub this device is enrolled to, who it is there, and whether the hub takes it now.
@@ -177,7 +179,7 @@ mod tests {
 
     #[test]
     fn the_mcp_auth_line_is_json() {
-        assert_eq!(serde_line("rhk_abc"), "{\"auth\": \"rhk_abc\"}\n");
-        assert_eq!(serde_line("a\"b\\c"), "{\"auth\": \"a\\\"b\\\\c\"}\n");
+        assert_eq!(auth_line("rhk_abc", "0.1.0"), "{\"auth\": \"rhk_abc\", \"version\": \"0.1.0\"}\n");
+        assert_eq!(auth_line("a\"b\\c", "0.1.0"), "{\"auth\": \"a\\\"b\\\\c\", \"version\": \"0.1.0\"}\n");
     }
 }

@@ -2,8 +2,8 @@
 //!
 //! The runner starts `rackhand operator mcp-bridge` as its one MCP server (stdio). That process holds no token: it connects to
 //! a socket the operator serves for this job and passes lines both ways. The operator's [`Broker`] on the other end of the
-//! socket opens the hub's MCP stream, sends the `{"auth": <token>}` line, and forwards each request and its answer. While the
-//! hub can't be reached, a tool call is answered with `hub_unreachable` and the next call tries again.
+//! socket opens the hub's MCP stream, sends the `{"auth": <token>, "version": <its version>}` line, and forwards each request
+//! and its answer. While the hub can't be reached, a tool call is answered with `hub_unreachable` and the next call tries again.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -28,6 +28,10 @@ pub type BoxStream = Box<dyn Stream>;
 #[async_trait::async_trait]
 pub trait Dialer: Send + Sync {
     async fn dial(&self) -> Result<BoxStream, String>;
+    /// The version the auth line carries (D213): the operator's.
+    fn version(&self) -> String {
+        env!("CARGO_PKG_VERSION").into()
+    }
 }
 
 /// The command a runner starts as its MCP server. It carries where to connect, never a token.
@@ -74,7 +78,8 @@ async fn proxy(conn: UnixStream, dialer: Arc<dyn Dialer>, token: String) {
             let opened = async {
                 let stream = dialer.dial().await?;
                 let (r, mut w) = tokio::io::split(stream);
-                let auth = format!("{}\n", json!({ "auth": token }));
+                // the operator's version goes with its key, as the CLI's does (D213)
+                let auth = format!("{}\n", json!({ "auth": token, "version": dialer.version() }));
                 w.write_all(auth.as_bytes()).await.map_err(|e| e.to_string())?;
                 Ok::<_, String>((BufReader::new(r), w))
             }
@@ -251,7 +256,7 @@ mod tests {
         let reply = ask(&mut conn, json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" })).await;
         assert_eq!(reply["result"]["echo"], "initialize");
         let seen = fake.seen.lock().unwrap().clone();
-        assert_eq!(seen[0], json!({ "auth": TOKEN }).to_string(), "{seen:?}");
+        assert_eq!(seen[0], json!({ "auth": TOKEN, "version": env!("CARGO_PKG_VERSION") }).to_string(), "{seen:?}");
         assert!(seen[1..].iter().all(|l| !l.contains("SECRET")), "{seen:?}");
         // the socket is the operator's alone
         use std::os::unix::fs::PermissionsExt;

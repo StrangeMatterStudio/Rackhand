@@ -137,6 +137,11 @@ async fn echo_server() -> SocketAddr {
 }
 
 async fn env(name: &str) -> Env {
+    env_at(name, None).await
+}
+
+/// A hub that checks the CLI's version as a hub of `version` does (D213); `None` checks none.
+async fn env_at(name: &str, version: Option<&str>) -> Env {
     let dir = std::env::temp_dir().join(format!("rackhand-cli-contract-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -201,7 +206,12 @@ async fn env(name: &str) -> Env {
     let keeps = Keeps::default();
     let kept = keeps.0.clone();
     let xfer = Xfer::new(Arc::new(keeps));
-    let mcp = Mcp::new(db.clone(), audit, Arc::new(Fixed));
+    let mut mcp = Mcp::new(db.clone(), audit, Arc::new(Fixed));
+    if let Some(v) = version {
+        tunnels.require_versions(rackhand_hub::version::rule(v));
+        xfer.require_versions(db.clone(), rackhand_hub::version::rule(v));
+        mcp = mcp.with_client_versions(rackhand_hub::version::rule(v));
+    }
     let j = join.clone();
     let router = Router::new(hub.clone(), registry.clone())
         .route(alpn::JOIN, handler(move |conn| j.clone().serve(conn)))
@@ -384,4 +394,148 @@ async fn mcp_stdio_lists_tools_and_calls_get_machine() {
 
 fn device_id(env: &Env) -> String {
     env.db.readers().with(|c| c.query_row("SELECT id FROM devices WHERE name = 'laptop'", [], |r| r.get(0))).unwrap()
+}
+
+/// The CLI's version (D213, T95): its tunnels, transfers and MCP sessions carry it, and a hub takes its own minor and the
+/// one before, as for a probe. The hub's version is forced, as no previous minor release exists yet.
+mod compat {
+    use rackhand_net::frames;
+    use rackhand_proto::close::CloseCode;
+    use rackhand_proto::tunnel::TunnelOpen;
+
+    use super::*;
+
+    const CLI: &str = env!("CARGO_PKG_VERSION");
+
+    /// The hub of the CLI's own version, and one a minor newer.
+    fn takes() -> [String; 2] {
+        let v = rackhand_release::binary::Version::parse(CLI).unwrap();
+        [CLI.to_string(), format!("{}.{}.7", v.0, v.1 + 1)]
+    }
+
+    async fn closed_with(conn: &iroh::endpoint::Connection) -> Option<CloseCode> {
+        let reason = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await.ok()?;
+        rackhand_net::close_code(&reason)
+    }
+
+    async fn mcp_initializes(env: &Env, key: &str) -> bool {
+        let (mut tx, input) = tokio::io::duplex(65536);
+        let (output, rx) = tokio::io::duplex(65536);
+        let (dirs, key) = (env.cli.clone(), key.to_string());
+        let session = tokio::spawn(async move { commands::mcp(&dirs, "home", &key, input, output).await });
+        let ask = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+        tx.write_all(format!("{ask}\n").as_bytes()).await.unwrap();
+        let mut lines = BufReader::new(rx).lines();
+        let line =
+            tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await.ok().and_then(|l| l.ok().flatten());
+        session.abort();
+        line.is_some_and(|l| l.contains("\"serverInfo\""))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cli_version_checked() {
+        for (i, hub) in takes().iter().enumerate() {
+            let env = env_at(&format!("compat-takes-{i}"), Some(hub)).await;
+            env.enroll().await;
+            let port = env.echo.port();
+            let (mut input_tx, input_rx) = tokio::io::duplex(1024);
+            let (output_tx, mut output_rx) = tokio::io::duplex(1024);
+            let dirs = env.cli.clone();
+            let task =
+                tokio::spawn(async move { commands::connect(&dirs, "home/web", port, input_rx, output_tx).await });
+            input_tx.write_all(b"hello").await.unwrap();
+            let mut got = vec![0u8; 5];
+            tokio::time::timeout(Duration::from_secs(10), output_rx.read_exact(&mut got)).await.expect(hub).unwrap();
+            assert_eq!(got, b"hello", "a tunnel through a hub of {hub}");
+            drop(input_tx);
+            task.await.unwrap().unwrap();
+            let path = env.cli.0.join("small.bin");
+            std::fs::write(&path, b"checked").unwrap();
+            commands::send(&env.cli, &path, "home/web:/var/lib/rackhand-run/incoming/small.bin", true).await.unwrap();
+            assert_eq!(*env.kept.lock().unwrap(), b"checked", "a transfer to a hub of {hub}");
+            let key = create_personal_key(&env.db, "u-bob", &device_id(&env), Scope::Read, now_ms() + 3_600_000)
+                .await
+                .unwrap()
+                .1;
+            assert!(mcp_initializes(&env, &key).await, "an MCP session with a hub of {hub}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn old_cli_refused_with_0x12() {
+        let v = rackhand_release::binary::Version::parse(CLI).unwrap();
+        // two minors newer than this CLI, a major newer, and one a minor older (the CLI is newer than its hub, D194)
+        let mut hubs = vec![format!("{}.{}.0", v.0, v.1 + 2), format!("{}.{}.0", v.0 + 1, v.1)];
+        if let Some(older) = v.1.checked_sub(1) {
+            hubs.push(format!("{}.{older}.9", v.0));
+        }
+        for (i, hub) in hubs.iter().enumerate() {
+            let env = env_at(&format!("compat-refused-{i}"), Some(hub)).await;
+            env.enroll().await;
+            let port = env.echo.port();
+            let (_, rx) = tokio::io::duplex(8);
+            let (tx, _) = tokio::io::duplex(8);
+            let e = commands::connect(&env.cli, "home/web", port, rx, tx).await.unwrap_err();
+            assert!(e.contains("doesn't take rackhand-cli"), "a tunnel, hub {hub}: {e}");
+            let path = env.cli.0.join("small.bin");
+            std::fs::write(&path, b"checked").unwrap();
+            let e = commands::send(&env.cli, &path, "home/web:/x", true).await.unwrap_err();
+            assert!(e.contains("doesn't take rackhand-cli"), "a transfer, hub {hub}: {e}");
+            assert!(env.kept.lock().unwrap().is_empty(), "nothing arrived");
+            let key = create_personal_key(&env.db, "u-bob", &device_id(&env), Scope::Read, now_ms() + 3_600_000)
+                .await
+                .unwrap()
+                .1;
+            assert!(!mcp_initializes(&env, &key).await, "no MCP session with a hub of {hub}");
+            let audited: i64 = env
+                .db
+                .readers()
+                .with(|c| {
+                    c.query_row(
+                        "SELECT count(*) FROM audit_log WHERE action = 'tunnel.refused' AND data LIKE '%UnsupportedVersion%'",
+                        [],
+                        |r| r.get(0),
+                    )
+                })
+                .unwrap();
+            assert_eq!(audited, 1, "the refused tunnel is audited");
+        }
+        // a CLI from before versions were carried: no version on the tunnel, the transfer or the MCP auth line
+        let env = env_at("compat-unversioned", Some(CLI)).await;
+        env.enroll().await;
+        let link = rackhand_cli::net::dial(&env.cli, "home", alpn::TUNNEL).await.unwrap();
+        let (mut send, _recv) = link.conn.open_bi().await.unwrap();
+        let open = TunnelOpen {
+            target: b"web".to_vec(),
+            port: u32::from(env.echo.port()),
+            purpose: "old".into(),
+            version: None,
+        };
+        frames::write_msg(&mut send, &open).await.unwrap();
+        assert_eq!(closed_with(&link.conn).await, Some(CloseCode::UnsupportedVersion), "a tunnel without a version");
+        let link = rackhand_cli::net::dial(&env.cli, "home", alpn::XFER).await.unwrap();
+        let (mut send, _recv) = link.conn.open_bi().await.unwrap();
+        let offer = XferOffer {
+            transfer_id: vec![1; 16],
+            kind: rackhand_proto::tunnel::XferKind::File as i32,
+            blake3: blake3::hash(b"x").as_bytes().to_vec(),
+            size: 1,
+            chunk_size: rackhand_net::xfer::CHUNK as u32,
+            target: b"web".to_vec(),
+            dest: "/x".into(),
+            version: None,
+        };
+        frames::write_msg(&mut send, &offer).await.unwrap();
+        assert_eq!(closed_with(&link.conn).await, Some(CloseCode::UnsupportedVersion), "a transfer without a version");
+        let key =
+            create_personal_key(&env.db, "u-bob", &device_id(&env), Scope::Read, now_ms() + 3_600_000).await.unwrap().1;
+        let link = rackhand_cli::net::dial(&env.cli, "home", alpn::MCP).await.unwrap();
+        let (mut send, _recv) = link.conn.open_bi().await.unwrap();
+        send.write_all(format!("{}\n", json!({ "auth": key })).as_bytes()).await.unwrap();
+        assert_eq!(
+            closed_with(&link.conn).await,
+            Some(CloseCode::UnsupportedVersion),
+            "an MCP session without a version"
+        );
+    }
 }

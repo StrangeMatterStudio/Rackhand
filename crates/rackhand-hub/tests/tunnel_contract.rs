@@ -211,7 +211,7 @@ async fn open(
 ) -> Result<(SendStream, RecvStream), String> {
     let conn = from.connect(to.clone(), alpn).await.map_err(|e| format!("connect: {e}"))?;
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
-    let open = TunnelOpen { target: target.to_vec(), port, purpose: "test".into() };
+    let open = TunnelOpen { target: target.to_vec(), port, purpose: "test".into(), version: None };
     frames::write_msg(&mut send, &open).await.map_err(|e| e.to_string())?;
     let body = frames::read(&mut recv).await.map_err(|e| format!("closed: {e:?} {:?}", conn.close_reason()))?;
     let reply = TunnelReply::decode(body.as_slice()).unwrap();

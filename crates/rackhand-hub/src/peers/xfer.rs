@@ -53,15 +53,7 @@ impl ByCaller {
 
 impl Opener for ByCaller {
     fn open<'a>(&'a self, caller: EndpointId, offer: &'a XferOffer) -> BoxFuture<'a, Result<Box<dyn Sink>, String>> {
-        let is_peer = self
-            .db
-            .readers()
-            .with(|c| {
-                c.query_row("SELECT count(*) FROM peers WHERE endpoint_id = ?1", [caller.to_string()], |r| {
-                    r.get::<_, i64>(0)
-                })
-            })
-            .is_ok_and(|n| n > 0);
+        let is_peer = is_peer(&self.db, caller);
         // a peer's stream is an action on a machine, judged with the machine's policy; its backup is kept here
         if is_peer && offer.kind != XferKind::Stream as i32 {
             self.peers.open(caller, offer)
@@ -71,8 +63,21 @@ impl Opener for ByCaller {
     }
 }
 
+/// Whether `caller` is a linked peer hub.
+pub fn is_peer(db: &rackhand_store::Db, caller: EndpointId) -> bool {
+    db.readers()
+        .with(|c| {
+            c.query_row("SELECT count(*) FROM peers WHERE endpoint_id = ?1", [caller.to_string()], |r| {
+                r.get::<_, i64>(0)
+            })
+        })
+        .is_ok_and(|n| n > 0)
+}
+
 pub struct Xfer {
     opener: Arc<dyn Opener>,
+    /// Which devices' versions are taken (D213); peers interoperate whatever their versions. Until it is set, any.
+    versions: std::sync::OnceLock<(Arc<rackhand_store::Db>, crate::version::Rule)>,
 }
 
 impl std::fmt::Debug for Xfer {
@@ -100,7 +105,13 @@ fn chunk_len(size: u64, index: u64) -> usize {
 
 impl Xfer {
     pub fn new(opener: Arc<dyn Opener>) -> Arc<Xfer> {
-        Arc::new(Xfer { opener })
+        Arc::new(Xfer { opener, versions: std::sync::OnceLock::new() })
+    }
+
+    /// Refuses an offer from anyone but a linked peer that carries no version, or one `rule` doesn't take, by closing the
+    /// connection with `0x12` (D213). Set once, before serving.
+    pub fn require_versions(&self, db: Arc<rackhand_store::Db>, rule: crate::version::Rule) {
+        let _ = self.versions.set((db, rule));
     }
 
     /// The router's handler for `rackhand/xfer/1`.
@@ -115,13 +126,21 @@ impl Xfer {
     async fn serve(self: Arc<Xfer>, conn: Connection) {
         let caller = conn.remote_id();
         while let Ok((send, recv)) = conn.accept_bi().await {
-            tokio::spawn(self.clone().one(caller, send, recv));
+            tokio::spawn(self.clone().one(conn.clone(), caller, send, recv));
         }
     }
 
-    async fn one(self: Arc<Xfer>, caller: EndpointId, mut send: SendStream, mut recv: RecvStream) {
+    async fn one(self: Arc<Xfer>, conn: Connection, caller: EndpointId, mut send: SendStream, mut recv: RecvStream) {
         let Ok(body) = frames::read(&mut recv).await else { return };
         let Ok(offer) = XferOffer::decode(body.as_slice()) else { return };
+        if let Some((db, rule)) = self.versions.get() {
+            let version = offer.version.as_ref().map(|v| v.version.as_str()).unwrap_or_default();
+            if !rule(version) && !is_peer(db, caller) {
+                tracing::warn!(device = %caller.fmt_short(), version, "a transfer from a CLI of an unsupported version");
+                rackhand_net::close(&conn, rackhand_proto::close::CloseCode::UnsupportedVersion);
+                return;
+            }
+        }
         let stream = offer.kind == XferKind::Stream as i32;
         if offer.chunk_size as usize != CHUNK || (!stream && offer.kind != XferKind::File as i32) {
             say(&mut send, done(false, "chunks are 1 MiB, and a transfer is a file or a stream")).await;

@@ -5,6 +5,8 @@ use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr};
 use prost::Message;
 use rackhand_net::frames;
+use rackhand_proto::close::CloseCode;
+use rackhand_proto::common::SemVer;
 use rackhand_proto::tunnel::{TunnelError, TunnelOpen, TunnelReply, tunnel_reply};
 
 use crate::config::{self, Dirs, Hub};
@@ -34,6 +36,20 @@ pub async fn dial(dirs: &Dirs, site: &str, alpn: &[u8]) -> Result<Link, String> 
     Ok(Link { endpoint, conn, hub })
 }
 
+/// This CLI's version, which its tunnels, transfers and MCP sessions carry (D213).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// What to tell the person when the hub closed `conn` because it doesn't take this CLI's version (`0x12`).
+pub fn unsupported(conn: &Connection) -> Option<String> {
+    let closed = conn.close_reason()?;
+    (rackhand_net::close_code(&closed) == Some(CloseCode::UnsupportedVersion)).then(|| {
+        format!(
+            "the hub doesn't take rackhand-cli {VERSION}: it takes its own minor version and the one before; \
+             update rackhand-cli to the hub's release"
+        )
+    })
+}
+
 fn why(e: TunnelError) -> &'static str {
     match e {
         TunnelError::OutOfScope => {
@@ -55,11 +71,16 @@ pub async fn open_tunnel(
 ) -> Result<(SendStream, RecvStream), String> {
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
     // the hub takes a machine's name in place of its id
-    let open = TunnelOpen { target: machine.as_bytes().to_vec(), port: u32::from(port), purpose: purpose.to_string() };
+    let open = TunnelOpen {
+        target: machine.as_bytes().to_vec(),
+        port: u32::from(port),
+        purpose: purpose.to_string(),
+        version: Some(SemVer { version: VERSION.into() }),
+    };
     frames::write_msg(&mut send, &open).await.map_err(|e| e.to_string())?;
-    let body = frames::read(&mut recv)
-        .await
-        .map_err(|e| format!("the hub closed the connection: {e:?} ({:?})", conn.close_reason()))?;
+    let body = frames::read(&mut recv).await.map_err(|e| {
+        unsupported(conn).unwrap_or_else(|| format!("the hub closed the connection: {e:?} ({:?})", conn.close_reason()))
+    })?;
     let reply = TunnelReply::decode(body.as_slice()).map_err(|e| e.to_string())?;
     match reply.reply {
         Some(tunnel_reply::Reply::Opened(true)) => Ok((send, recv)),

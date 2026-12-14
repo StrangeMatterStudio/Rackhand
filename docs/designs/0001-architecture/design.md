@@ -645,7 +645,8 @@ into `JobEvent`s and sends SIGTERM at the deadline, which ends `claude` and its 
 #### 7.3.6 MCP (`rackhand/mcp/1`)
 
 Framing: one bidirectional stream per MCP session, carrying newline-delimited JSON-RPC 2.0 (MCP stdio framing). The
-first line is `{"auth": "<job token or device key>"}`. Callers:
+first line is `{"auth": "<job token or device key>", "version": "<x.y.z>"}`; the hub closes a caller whose version its
+rule refuses with `0x12` after the rpc error `-32001 unsupported_version` (D213). Callers:
 - **Operator jobs**, through `rackhand operator mcp-bridge`, with a job token.
 - **People**, through `rackhand-cli mcp --hub <site>`, a stdio MCP server on their computer that dials the hub with its
   device key (7.3.1) and a personal MCP key (scope `read` or `read_request`, expiry default 90 days, at most 1 year).
@@ -863,12 +864,14 @@ Because a crash can lose queued messages, Incidents also reconciles on start and
 - **Who may open one:** devices (with an account on the owning hub, role responder or admin, tunnel ports allowed by
   the target's policy, default 22), runbook jobs (`tunnel` and `transfer` steps), hubs reaching their remote-mode
   probes, and peer hubs sending a backup to a hub that granted them a backup quota. The caller dials the hub that owns the target machine directly (iroh picks direct or relay).
-- **Tunnel:** `TunnelOpen { target: Ulid, port: u16, purpose: String }` on a bidirectional stream; the hub checks
+- **Tunnel:** `TunnelOpen { target: Ulid, port: u16, purpose: String, version: SemVer }` on a bidirectional stream; the
+  hub closes a device whose version its rule refuses with `0x12` and audits `tunnel.refused` (D213), then checks
   policy, opens TCP to the machine (or a tunnel to its remote-mode probe) and splices bytes. Errors: `out_of_scope`,
   `port_not_allowed`, `machine_unreachable`.
 - **CLI:** `rackhand-cli connect <site>/<machine> <port>` (stdin/stdout, for SSH `ProxyCommand`);
   `rackhand-cli forward <local-port> <site>/<machine>:<port>` binds 127.0.0.1 only.
-- **Transfer:** content-addressed, BLAKE3-verified, 1 MiB chunks, resumable from the last verified chunk.
+- **Transfer:** `XferOffer` carries the sender's `version`; a device the hub's rule refuses is closed with `0x12`,
+  and a peer hub is exempt (peers interoperate whatever their versions, D213). Content-addressed, BLAKE3-verified, 1 MiB chunks, resumable from the last verified chunk.
   `rackhand-cli send <path> <site>/<machine>:<dest>` and the runbook `transfer` step. The sender streams to the hub that
   owns the target; that hub writes to the machine over SSH as `rackhand`, through the wrapper command
   `run receive <dest>`, which only accepts destinations under the policy's `transfer_roots` (default
@@ -2419,3 +2422,4 @@ None.
 | 2026-11-25 | 7.8.1 (D206, D207): every row is a key of `config/hub.toml` with its default and range (the check interval, patch windows and ports stay per item), refused out of range on save and applied where used; the probe's interval, tuples and series cap reach probes at connect (a restart applies them); approval expiry is 24 h everywhere; the peer silent warning follows 3 summary intervals; `ProbeConfig` gains `series_cap`; T98, owner to confirm | Implementation (T98) | Implementation run |
 | 2026-12-08 | 7.7.2 and 7.8.1 (D210): `hub.toml` names a provided dashboard certificate (`tls_cert`, `tls_key`) and the address people use (`public_url`); passkeys are offered for that host when it is a name and the certificate is trusted, provided or served by a reverse proxy in `trusted_proxies`; the self-signed certificate follows `names`; ACME with a DNS challenge waits, owner to confirm | Implementation (task board: passkeys and the dashboard certificate) | Implementation run |
 | 2026-12-14 | 7.6.6 (D212): `port.new_listener` for a UDP socket owned by a known time or network client, matched on its full executable path, is recorded at info instead of warning; every event is still kept, and anything else that listens stays a warning | Final validation: `systemd-timesyncd` raised a warning after a network cut (TOOLS-590) | Owen |
+| 2026-12-14 | 5.2, 7.3.6, 7.3.11 (D213): the CLI reports its version on the MCP auth line, `TunnelOpen` and `XferOffer` (field `version`), so the hub applies the probe and operator rule to it and closes a refused one with `0x12`, newer as well as older (D194); operators send their version on the MCP auth line too; peers stay exempt on transfer; relays still report none, as they never dial a Rackhand ALPN; closes D193 | Final validation (TOOLS-586) | Owen |

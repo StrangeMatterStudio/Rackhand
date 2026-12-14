@@ -120,6 +120,8 @@ struct Inner {
     observations: Arc<dyn Observations>,
     actions: Option<crate::actions::Actions>,
     library: Option<crate::library::items::Library>,
+    /// Which client versions a session's auth line may carry (D213); `None` takes any, with or without one.
+    versions: Option<crate::version::Rule>,
     /// Call times per token, for the rate limit.
     calls: Mutex<HashMap<String, VecDeque<i64>>>,
 }
@@ -133,6 +135,15 @@ impl std::fmt::Debug for Mcp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Mcp")
     }
+}
+
+/// How an MCP session ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Session {
+    /// The stream ended, or the session was refused for its key.
+    Ended,
+    /// The auth line carried no version, or one the hub doesn't take (D213): the connection closes with `0x12`.
+    UnsupportedVersion,
 }
 
 /// Reads one line of at most [`MAX_LINE`] bytes; `None` at the end of the stream or on a longer line.
@@ -191,9 +202,19 @@ impl Mcp {
                 observations,
                 actions: None,
                 library: None,
+                versions: None,
                 calls: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    /// Refuses a session whose auth line carries no `version`, or one `rule` doesn't take, by closing the connection with
+    /// `0x12` (D213); before serving.
+    pub fn with_client_versions(mut self, rule: crate::version::Rule) -> Mcp {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.versions = Some(rule);
+        }
+        self
     }
 
     /// Actions, for the tools that run something; before serving.
@@ -225,33 +246,46 @@ impl Mcp {
     pub async fn serve(&self, conn: Connection) {
         let peer = conn.remote_id();
         while let Ok((send, recv)) = conn.accept_bi().await {
-            let mcp = self.clone();
-            tokio::spawn(async move { mcp.session(recv, send, peer).await });
+            let (mcp, conn) = (self.clone(), conn.clone());
+            tokio::spawn(async move {
+                if mcp.session(recv, send, peer).await == Session::UnsupportedVersion {
+                    rackhand_net::close(&conn, rackhand_proto::close::CloseCode::UnsupportedVersion);
+                }
+            });
         }
     }
 
     /// One session: the auth line, then requests until the stream ends.
-    pub async fn session<R, W>(&self, reader: R, mut writer: W, peer: EndpointId)
+    pub async fn session<R, W>(&self, reader: R, mut writer: W, peer: EndpointId) -> Session
     where
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
         let mut reader = BufReader::new(reader);
-        let token = read_line(&mut reader).await.and_then(|l| serde_json::from_str::<Value>(&l).ok()).and_then(|v| {
-            v.as_object().filter(|o| o.len() == 1).and_then(|o| o.get("auth")?.as_str().map(str::to_string))
+        // `{"auth": "<key>", "version": "<x.y.z>"}`; the version is the client's (D213)
+        let line = read_line(&mut reader).await.and_then(|l| serde_json::from_str::<Value>(&l).ok());
+        let fields = line.as_ref().and_then(Value::as_object).filter(|o| {
+            o.keys().all(|k| k == "auth" || k == "version") && o.get("version").is_none_or(Value::is_string)
         });
+        let version = fields.and_then(|o| o.get("version")?.as_str()).unwrap_or_default();
+        if fields.is_some() && self.inner.versions.as_ref().is_some_and(|rule| !rule(version)) {
+            let _ = write_line(&mut writer, &rpc_error(Value::Null, -32001, "unsupported_version")).await;
+            let _ = writer.shutdown().await;
+            return Session::UnsupportedVersion;
+        }
+        let token = fields.and_then(|o| o.get("auth")?.as_str().map(str::to_string));
         let first = token.as_deref().map_or(Err("unauthorized"), |t| auth::check(&self.inner.db, t, &peer, now_ms()));
         let refused = first.as_ref().err().copied();
         let (Some(token), None) = (token, refused) else {
             let code = refused.unwrap_or("unauthorized");
             let _ = write_line(&mut writer, &rpc_error(Value::Null, -32001, code)).await;
             let _ = writer.shutdown().await;
-            return;
+            return Session::Ended;
         };
         while let Some(line) = read_line(&mut reader).await {
             let Ok(msg) = serde_json::from_str::<Value>(&line) else {
                 if !write_line(&mut writer, &rpc_error(Value::Null, -32700, "parse error")).await {
-                    return;
+                    return Session::Ended;
                 }
                 continue;
             };
@@ -266,14 +300,14 @@ impl Mcp {
                     let ended = ToolError::new("deadline_exceeded", "the job has ended or its token expired");
                     let reply = json!({ "jsonrpc": "2.0", "id": id, "result": tool_result(Err(ended)) });
                     if !write_line(&mut writer, &reply).await {
-                        return;
+                        return Session::Ended;
                     }
                     continue;
                 }
                 None => {
                     let _ = write_line(&mut writer, &rpc_error(id, -32001, "unauthorized")).await;
                     let _ = writer.shutdown().await;
-                    return;
+                    return Session::Ended;
                 }
             };
             let reply = match method {
@@ -293,9 +327,10 @@ impl Mcp {
                 _ => rpc_error(id, -32601, "method not found"),
             };
             if !write_line(&mut writer, &reply).await {
-                return;
+                return Session::Ended;
             }
         }
+        Session::Ended
     }
 
     fn caller(&self, token: &str, peer: &EndpointId) -> Option<Caller> {

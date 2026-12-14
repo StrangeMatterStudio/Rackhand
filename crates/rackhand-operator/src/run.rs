@@ -111,6 +111,8 @@ impl Link {
 
 /// The hub's MCP streams, one connection kept for all of a job's.
 struct IrohDialer {
+    /// The operator's version, which its hello carries too.
+    version: String,
     endpoint: iroh::Endpoint,
     ticket: Ticket,
     conn: tokio::sync::Mutex<Option<Connection>>,
@@ -131,6 +133,9 @@ impl Dialer for IrohDialer {
         let conn = held.as_ref().ok_or("no connection")?;
         let (send, recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
         Ok(Box::new(tokio::io::join(recv, send)))
+    }
+    fn version(&self) -> String {
+        self.version.clone()
     }
 }
 
@@ -291,8 +296,12 @@ impl Operator {
             tracing::error!(hub = %link.hub.site, "the stored hub address is unreadable");
             return;
         };
-        let dialer =
-            Arc::new(IrohDialer { endpoint: endpoint.clone(), ticket: ticket.clone(), conn: Default::default() });
+        let dialer = Arc::new(IrohDialer {
+            version: self.version.clone(),
+            endpoint: endpoint.clone(),
+            ticket: ticket.clone(),
+            conn: Default::default(),
+        });
         let mut wait = Duration::from_secs(1);
         loop {
             let started = std::time::Instant::now();

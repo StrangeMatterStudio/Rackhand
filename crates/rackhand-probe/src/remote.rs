@@ -100,7 +100,7 @@ mod tests {
     const MACHINE: [u8; 16] = [7; 16];
 
     fn open(target: &[u8], port: u32) -> TunnelOpen {
-        TunnelOpen { target: target.to_vec(), port, purpose: "ssh".into() }
+        TunnelOpen { target: target.to_vec(), port, purpose: "ssh".into(), version: None }
     }
 
     #[test]

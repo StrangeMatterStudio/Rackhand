@@ -103,6 +103,11 @@ pub async fn hash_file(path: &Path) -> Result<[u8; 32], XferError> {
     .map_err(|e| XferError::Source(format!("{}: {e}", path.display())))
 }
 
+/// This release's version, which an offer carries (D213): a hub checks a device's.
+fn own_version() -> Option<rackhand_proto::common::SemVer> {
+    Some(rackhand_proto::common::SemVer { version: env!("CARGO_PKG_VERSION").into() })
+}
+
 /// Sends the file at `path` to `dest` on the machine `target`. `progress` is told after each chunk the receiver took how many
 /// of the file's chunks it has.
 pub async fn send_file(
@@ -125,6 +130,7 @@ pub async fn send_file(
         chunk_size: CHUNK as u32,
         target: target.to_vec(),
         dest: dest.to_string(),
+        version: own_version(),
     };
     send(conn, &offer, &mut FileSource { file, size }, progress).await
 }
@@ -200,6 +206,7 @@ pub async fn send_stream(
         chunk_size: CHUNK as u32,
         target: target.to_vec(),
         dest: dest.to_string(),
+        version: own_version(),
     };
     write(&mut tx, &offer).await?;
     match answer(&mut rx).await? {

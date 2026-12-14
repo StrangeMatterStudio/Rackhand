@@ -17,6 +17,7 @@ use prost::Message;
 use rackhand_net::frames;
 use rackhand_net::router::{Handler, handler};
 use rackhand_proto::alpn;
+use rackhand_proto::common::SemVer;
 use rackhand_proto::tunnel::{TunnelError, TunnelOpen, TunnelReply, tunnel_reply};
 use rackhand_store::Db;
 use rusqlite::OptionalExtension;
@@ -131,7 +132,12 @@ impl Network {
         let work = async {
             let conn = endpoint.connect(addr, alpn::TUNNEL).await.map_err(|_| TunnelError::MachineUnreachable)?;
             let (mut send, mut recv) = conn.open_bi().await.map_err(|_| TunnelError::MachineUnreachable)?;
-            let open = TunnelOpen { target: machine.to_bytes().to_vec(), port: u32::from(port), purpose: "ssh".into() };
+            let open = TunnelOpen {
+                target: machine.to_bytes().to_vec(),
+                port: u32::from(port),
+                purpose: "ssh".into(),
+                version: Some(SemVer { version: env!("CARGO_PKG_VERSION").into() }),
+            };
             frames::write_msg(&mut send, &open).await.map_err(|_| TunnelError::MachineUnreachable)?;
             let body = frames::read(&mut recv).await.map_err(|_| TunnelError::MachineUnreachable)?;
             let reply = TunnelReply::decode(body.as_slice()).map_err(|_| TunnelError::MachineUnreachable)?;
@@ -312,6 +318,8 @@ pub struct Tunnels {
     db: Arc<Db>,
     audit: Audit,
     backend: Arc<dyn Backend>,
+    /// Which CLI versions are taken (D213); until it is set, any.
+    versions: std::sync::OnceLock<crate::version::Rule>,
 }
 
 impl std::fmt::Debug for Tunnels {
@@ -322,7 +330,13 @@ impl std::fmt::Debug for Tunnels {
 
 impl Tunnels {
     pub fn new(db: Arc<Db>, audit: Audit, backend: Arc<dyn Backend>) -> Arc<Tunnels> {
-        Arc::new(Tunnels { db, audit, backend })
+        Arc::new(Tunnels { db, audit, backend, versions: std::sync::OnceLock::new() })
+    }
+
+    /// Refuses a tunnel whose `TunnelOpen` carries no version, or one `rule` doesn't take, by closing the connection with
+    /// `0x12` (D213). Set once, before serving.
+    pub fn require_versions(&self, rule: crate::version::Rule) {
+        let _ = self.versions.set(rule);
     }
 
     /// The router's handler for `rackhand/tunnel/1`.
@@ -337,7 +351,7 @@ impl Tunnels {
     async fn serve(self: Arc<Tunnels>, conn: Connection) {
         let caller = conn.remote_id();
         while let Ok((send, recv)) = conn.accept_bi().await {
-            tokio::spawn(self.clone().one(caller, send, recv));
+            tokio::spawn(self.clone().one(conn.clone(), caller, send, recv));
         }
     }
 
@@ -365,10 +379,23 @@ impl Tunnels {
         let _ = self.audit.append(&format!("user:{who}"), action, Some(machine), &data.to_string()).await;
     }
 
-    async fn one(self: Arc<Tunnels>, caller: EndpointId, mut send: SendStream, mut recv: RecvStream) {
+    async fn one(self: Arc<Tunnels>, conn: Connection, caller: EndpointId, mut send: SendStream, mut recv: RecvStream) {
         let Ok(body) = frames::read(&mut recv).await else { return };
         let Ok(open) = TunnelOpen::decode(body.as_slice()) else { return };
         let machine = resolve_machine(&self.db, &open.target).unwrap_or_default();
+        let version = open.version.as_ref().map(|v| v.version.as_str()).unwrap_or_default();
+        if self.versions.get().is_some_and(|rule| !rule(version)) {
+            let who = self.person(caller).map(|p| p.user).unwrap_or_else(|| caller.fmt_short().to_string());
+            self.record(
+                "tunnel.refused",
+                &who,
+                &machine,
+                serde_json::json!({ "port": open.port, "error": "UnsupportedVersion", "version": version }),
+            )
+            .await;
+            rackhand_net::close(&conn, rackhand_proto::close::CloseCode::UnsupportedVersion);
+            return;
+        }
         let reply = |e: Option<TunnelError>| TunnelReply {
             reply: Some(match e {
                 None => tunnel_reply::Reply::Opened(true),

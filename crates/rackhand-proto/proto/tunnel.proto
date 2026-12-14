@@ -2,10 +2,15 @@
 syntax = "proto3";
 package rackhand.tunnel;
 
+import "common.proto";
+
 message TunnelOpen {
   bytes target = 1;
   uint32 port = 2;
   string purpose = 3;
+  // The sender's version (D213). A hub checks it for a device's CLI and closes the connection with `0x12` when it is missing
+  // or outside its own minor and the one before; a probe ignores it.
+  rackhand.common.SemVer version = 4;
 }
 
 enum TunnelError {
@@ -39,6 +44,8 @@ message XferOffer {
   uint32 chunk_size = 5;
   bytes target = 6;
   string dest = 7; // file destination, or the receiving command for streams
+  // The sender's version (D213). A hub checks a device's, as for `TunnelOpen`; a peer's and a hub's own are not checked.
+  rackhand.common.SemVer version = 8;
 }
 
 message XferResume { uint64 next_chunk = 1; }
