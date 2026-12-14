@@ -429,7 +429,7 @@ ranges for its site networks; the real lab's details live only in the untracked 
   proves both conditions against recorded event payloads.
 - **Depends on:** T02
 - **Changes:**
-  - `.github/workflows/ci.yml`: jobs `fast` (`[self-hosted, sm-linux]`), `it` (`[self-hosted, sm-linux-docker]`),
+  - `.github/workflows/ci.yml`: jobs `fast` (`[self-hosted, sm-linux]`), `it` (`[self-hosted, sm-linux-docker-large]`),
     `net` and `ebpf` (`[self-hosted, sm-linux-kvm]`), `perf` (nightly schedule, `[self-hosted, sm-linux-kvm]`), `win`
     (`[self-hosted, sm-linux]`). Each job's `if:` is the guard
     `github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name ==
@@ -483,8 +483,8 @@ ranges for its site networks; the real lab's details live only in the untracked 
   and performance tiers, and this public repository may use the runner group.
 - **Depends on:** T03
 - **Changes:**
-  - Owner, in the runner service's configuration (not in this repository): profile `linux-docker` with labels
-    `[self-hosted, sm-linux-docker]`, `docker: true`, at least 4 CPUs, 8 GB memory and 40 GB disk; profile `linux-kvm`
+  - Owner, in the runner service's configuration (not in this repository): profile `linux-docker-large` with labels
+    `[self-hosted, sm-linux-docker-large]`, `docker: true`, at least 4 CPUs, 8 GB memory and 40 GB disk; profile `linux-kvm`
     with labels `[self-hosted, sm-linux-kvm]`, `/dev/kvm` passed into the runner container, `docker: true` (the net
     and eBPF tiers build their kernels and VM root filesystem in containers), user namespaces allowed (`unshare -r`),
     at least 4 CPUs, 8 GB memory and 40 GB disk; runner time limits of at least 60 minutes for `it`, `net` and `ebpf`. Where a profile needs something the
@@ -505,7 +505,7 @@ ranges for its site networks; the real lab's details live only in the untracked 
   gh run watch --repo StrangeMatterStudio/Rackhand --exit-status $(gh run list --repo StrangeMatterStudio/Rackhand --workflow ci.yml --branch design/0001-architecture --limit 1 --json databaseId --jq '.[0].databaseId')
   ```
   Expected: the run succeeds; the `runners` job for each enabled label set prints its facts (Docker server version on
-  `sm-linux-docker`, a writable `/dev/kvm` on `sm-linux-kvm`), and every enabled tier job is green.
+  `sm-linux-docker-large`, a writable `/dev/kvm` on `sm-linux-kvm`), and every enabled tier job is green.
 - **Regression:** `cargo xtask ci fast`: exit 0.
 - **Manual verification:** MV1 (the owner creates the profiles and the runner group setting).
 - **Done when:**

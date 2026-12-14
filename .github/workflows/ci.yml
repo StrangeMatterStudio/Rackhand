@@ -47,7 +47,7 @@ jobs:
       - name: cargo xtask ci win
         run: cargo xtask ci win
   it:
-    runs-on: [self-hosted, sm-linux-docker]
+    runs-on: [self-hosted, sm-linux-docker-large]
     if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' }}
     timeout-minutes: 60
     steps:
@@ -94,7 +94,7 @@ jobs:
       - name: Runner facts
         run: ci/runner-facts.sh
   runners-docker:
-    runs-on: [self-hosted, sm-linux-docker]
+    runs-on: [self-hosted, sm-linux-docker-large]
     if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' }}
     timeout-minutes: 60
     steps:

@@ -22,7 +22,7 @@ pub const NIGHTLY: &str = "(github.event_name == 'schedule' || github.event_name
 /// Runner label set to the repository variable that says such a runner exists (T04).
 const LABEL_VARS: &[(&str, &str)] = &[
     ("sm-linux", "RACKHAND_CI_LINUX"),
-    ("sm-linux-docker", "RACKHAND_CI_DOCKER"),
+    ("sm-linux-docker-large", "RACKHAND_CI_DOCKER"),
     ("sm-linux-kvm", "RACKHAND_CI_KVM"),
 ];
 
