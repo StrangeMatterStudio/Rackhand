@@ -110,7 +110,9 @@ mod tests {
             ],
         );
         let me = std::fs::metadata(&dir).unwrap().uid();
-        let passwd = format!("root:x:0:0::/root:/bin/sh\nalice:x:{me}:{me}::/home/alice:/bin/sh\n");
+        // another user first, never with this uid: the tests may run as root
+        let other = me + 1;
+        let passwd = format!("bob:x:{other}:{other}::/home/bob:/bin/sh\nalice:x:{me}:{me}::/home/alice:/bin/sh\n");
         let found = scan(&dir, &passwd, 1_000_000, 100);
         assert_eq!(
             found.iter().map(|p| (p.pid, p.exe.as_str())).collect::<Vec<_>>(),

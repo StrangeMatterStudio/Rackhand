@@ -184,8 +184,11 @@ mod probe {
             env.state("unsupported")["buffered"].as_u64().unwrap_or(0) >= 100
         })
         .await;
-        let hourly = clock.sleeps.lock().unwrap().iter().filter(|d| **d == Duration::from_secs(3_600)).count();
-        assert!(hourly >= 2, "and waits another hour after the next 0x12");
+        // the state file says so before the probe has reconnected, so the next refusal is waited for too
+        until("another hourly wait after the next 0x12", || {
+            clock.sleeps.lock().unwrap().iter().filter(|d| **d == Duration::from_secs(3_600)).count() >= 2
+        })
+        .await;
         task.abort();
     }
 
