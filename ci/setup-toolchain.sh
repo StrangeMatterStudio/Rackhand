@@ -5,7 +5,10 @@
 set -euo pipefail
 export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 export PATH="$CARGO_HOME/bin:$HOME/.local/bin:$PATH"
-mkdir -p "$HOME/.local/bin"
+mkdir -p "$HOME/.local/bin" "$RUSTUP_HOME"
+# jobs that share a cache install one at a time: rustup breaks an install that another one runs into (D216)
+exec 9>"$RUSTUP_HOME/.rackhand-install.lock"
+flock 9
 if ! command -v rustup >/dev/null; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
 fi

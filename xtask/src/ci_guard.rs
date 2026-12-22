@@ -569,4 +569,44 @@ mod tests {
             }
         }
     }
+
+    /// Concurrent jobs of one repository share a runner's cache, and rustup breaks an install that another one runs
+    /// into (D216).
+    #[cfg(unix)]
+    #[test]
+    fn toolchain_installs_sharing_a_cache_wait_for_each_other() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("rackhand-toolchain-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (cargo_home, rustup_home) = (dir.join("cargo"), dir.join("rustup"));
+        std::fs::create_dir_all(cargo_home.join("bin")).unwrap();
+        std::fs::create_dir_all(&rustup_home).unwrap();
+        // a stand-in rustup that fails when another one is at work in the same RUSTUP_HOME
+        let rustup = cargo_home.join("bin/rustup");
+        std::fs::write(
+            &rustup,
+            "#!/bin/sh\nset -e\nmkdir \"$RUSTUP_HOME/busy\"\nsleep 1\nrmdir \"$RUSTUP_HOME/busy\"\necho ran >> \"$RUSTUP_HOME/runs\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&rustup, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let jobs: Vec<_> = (0..3)
+            .map(|n| {
+                std::process::Command::new("bash")
+                    .arg(crate::workspace_root().join("ci/setup-toolchain.sh"))
+                    .env("CARGO_HOME", &cargo_home)
+                    .env("RUSTUP_HOME", &rustup_home)
+                    .env("HOME", dir.join(format!("home{n}")))
+                    .env_remove("GITHUB_PATH")
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for job in jobs {
+            let out = job.wait_with_output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+        assert_eq!(std::fs::read_to_string(rustup_home.join("runs")).unwrap().lines().count(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
