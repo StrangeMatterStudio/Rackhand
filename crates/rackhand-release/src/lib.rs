@@ -3,8 +3,8 @@
 //! over the file (prehashed with BLAKE2b-512, or the legacy unhashed form) and a global signature over the signature
 //! and its trusted comment.
 //!
-//! The pinned keys are `keys/current.pub` and `keys/standby.pub` (minisign public key files), which the maintainer
-//! creates offline before the first release (T91); until then nothing verifies. The `test-keys` feature pins the test
+//! The pinned keys are `keys/current.pub` and `keys/standby.pub` (minisign public key files), whose private halves the
+//! maintainer made and keeps offline (T91). The `test-keys` feature pins the test
 //! keys of `tests/keys/` instead; a release build never enables it.
 
 pub mod binary;

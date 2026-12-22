@@ -13,12 +13,16 @@ separately and used for nothing else. They are minisign keys (Ed25519).
 Create them once, offline, before the first release:
 
 ```sh
-minisign -G -p current.pub -s current.key     # protect current.key with a passphrase; keep it offline
-minisign -G -p standby.pub -s standby.key     # a different passphrase, a different place
+minisign -G -E -p current.pub -s current.key     # protect current.key with a passphrase; keep it offline
+minisign -G -E -p standby.pub -s standby.key     # a different passphrase, a different place
 ```
 
-Commit only the public halves, as `crates/rackhand-release/keys/current.pub` and `keys/standby.pub`. Until they are there, a
-release build pins no key and `rackhand-verify` refuses everything (`no release keys are pinned in this build`).
+`-E` asks for Ed25519. minisign 2 makes post-quantum (SLH-DSA) keys without it, which Rackhand can't read; minisign 0.12 and
+earlier don't have the option and make Ed25519 keys anyway. The key line of a usable `.pub` file starts with `RW`.
+
+Commit only the public halves, as `crates/rackhand-release/keys/current.pub` and `keys/standby.pub`. Without a
+usable key there, a release build pins none and `rackhand-verify` refuses everything (`no release keys are pinned in this build`);
+`both_committed_release_keys_are_pinned` in `crates/rackhand-release` checks both.
 
 Never put a private key, a passphrase or a signing script in the repository, in a workflow, or on a runner.
 
@@ -81,7 +85,7 @@ from it pin the new pair. A release signed by neither key is never installed.
 
 ## Trying the procedure (MV17)
 
-The first time, run steps 4 and 5 with a throwaway pair instead of the real one: make two keys with `minisign -G`, put their
+The first time, run steps 4 and 5 with a throwaway pair instead of the real one: make two keys with `minisign -G -E`, put their
 public halves in `crates/rackhand-release/keys/` in a scratch checkout, build `rackhand-verify` there, and sign and verify a
 directory as above. Check that a file changed after signing, a file added to the directory, and a signature from a third key
 are each refused. The tests in `crates/rackhand-release` do the same with the keys of `tests/keys/`; this is the one done by

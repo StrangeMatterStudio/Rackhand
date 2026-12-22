@@ -56,10 +56,18 @@ fn test_key_files_match_their_seeds() {
     }
 }
 
+/// `pinned` leaves out a key it can't parse, so a bad file would pin one key, or none, without a word. The
+/// workspace's tests are built with `test-keys`, so the files are checked whatever this build pins.
 #[test]
-fn release_build_pins_nothing_until_the_keys_exist() {
+fn both_committed_release_keys_are_pinned() {
+    let files = [include_str!("../keys/current.pub"), include_str!("../keys/standby.pub")];
+    let [current, standby] = files.map(|f| PublicKey::parse(f).expect("a minisign Ed25519 public key"));
+    assert_ne!(current, standby, "two different keys");
+    for (key, file) in [(&current, files[0]), (&standby, files[1])] {
+        assert_eq!(key.to_file(), file, "the comment names the key's id");
+    }
     #[cfg(not(feature = "test-keys"))]
-    assert_eq!(verify(b"x", "junk"), Err(VerifyError::NoKeys), "the placeholders pin no key");
+    assert_eq!(pinned(), [(Pinned::Current, current), (Pinned::Standby, standby)]);
 }
 
 mod manifest {
