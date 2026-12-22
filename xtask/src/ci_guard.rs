@@ -544,4 +544,29 @@ mod tests {
             assert_eq!(runs, !kvm && job.name != "perf", "job {}", job.name);
         }
     }
+
+    /// A job that runs a script of this repository needs the repository: a runner starts with an empty workspace.
+    #[test]
+    fn jobs_that_run_repository_scripts_check_out_first() {
+        let root = crate::workspace_root();
+        for file in ["ci.yml", "ci-github-hosted.yml", "release.yml"] {
+            let text = std::fs::read_to_string(root.join(".github/workflows").join(file)).unwrap();
+            let docs = YamlLoader::load_from_str(&text).unwrap();
+            let Yaml::Hash(jobs) = &docs[0]["jobs"] else { panic!("{file} has no jobs") };
+            for (name, job) in jobs {
+                let steps = job["steps"].as_vec().unwrap();
+                let checkout =
+                    steps.iter().position(|s| s["uses"].as_str().is_some_and(|u| u.starts_with("actions/checkout@")));
+                let script = steps
+                    .iter()
+                    .position(|s| s["run"].as_str().is_some_and(|r| r.contains("ci/") || r.contains("cargo xtask")));
+                if let Some(script) = script {
+                    assert!(
+                        checkout.is_some_and(|c| c < script),
+                        "{file}: job {name:?} runs a script with no checkout"
+                    );
+                }
+            }
+        }
+    }
 }
