@@ -285,18 +285,42 @@ mod operator {
         }
     }
 
-    async fn until(limit: Duration, what: &str, mut f: impl FnMut() -> bool) {
+    #[tokio::test]
+    async fn a_wait_that_runs_out_says_what_was_there_at_the_end() {
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        let waited = tokio::spawn(async move {
+            until(
+                Duration::from_millis(500),
+                || format!("polled {} times", seen.load(std::sync::atomic::Ordering::SeqCst)),
+                || {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    false
+                },
+            )
+            .await;
+        })
+        .await;
+        let panic = waited.expect_err("the wait ran out").into_panic();
+        let message = panic.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(message.starts_with("not within 500ms: polled "), "{message}");
+        assert!(!message.ends_with("polled 0 times"), "the message was read before the wait: {message}");
+    }
+
+    /// Waits for `f`, and when the time runs out says `what()` as it is then, so a log in it shows what happened.
+    async fn until(limit: Duration, what: impl Fn() -> String, mut f: impl FnMut() -> bool) {
         let start = std::time::Instant::now();
         while !f() {
-            assert!(start.elapsed() < limit, "not within {limit:?}: {what}");
+            assert!(start.elapsed() < limit, "not within {limit:?}: {}", what());
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 
     async fn when_connected(hub: &InHub, op: &OperatorProcess) {
-        until(Duration::from_secs(40), &format!("the operator connected: {}", op.log()), || {
-            !hub.assist.connected_operators().is_empty()
-        })
+        until(
+            Duration::from_secs(40),
+            || format!("the operator connected: {}", op.log()),
+            || !hub.assist.connected_operators().is_empty(),
+        )
         .await;
     }
 
@@ -333,9 +357,11 @@ mod operator {
         let (AssistResult::Accepted { job_id: ja, .. }, AssistResult::Accepted { job_id: jb, .. }) = (a, b) else {
             panic!("a hub's job wasn't accepted: {}", op.log())
         };
-        until(Duration::from_secs(60), &format!("both jobs succeeded: {}", op.log()), || {
-            job(&alpha.db, &ja).0 == "succeeded" && job(&beta.db, &jb).0 == "succeeded"
-        })
+        until(
+            Duration::from_secs(60),
+            || format!("both jobs succeeded: {}", op.log()),
+            || job(&alpha.db, &ja).0 == "succeeded" && job(&beta.db, &jb).0 == "succeeded",
+        )
         .await;
         let (ta, tb) = (transcript(&alpha.db, &ja).join("\n"), transcript(&beta.db, &jb).join("\n"));
         assert!(ta.contains("looking") && ta.contains("list_machines") && ta.contains("alpha"), "{ta}");
@@ -379,9 +405,11 @@ mod operator {
         let admin = Decider { user: "admin".into(), role: Role::Admin, step_up_fresh: true };
         let decide = Approvals::new(hub.db.clone());
         for (n, runbook) in ["step-one", "step-two"].iter().enumerate() {
-            until(Duration::from_secs(40), &format!("an approval for {runbook}: {}", op.log()), || {
-                approvals(&hub.db).len() > n
-            })
+            until(
+                Duration::from_secs(40),
+                || format!("an approval for {runbook}: {}", op.log()),
+                || approvals(&hub.db).len() > n,
+            )
             .await;
             let all = approvals(&hub.db);
             assert_eq!(all.len(), n + 1, "the next change isn't asked for before this one is decided: {all:?}");
@@ -396,9 +424,11 @@ mod operator {
             assert_eq!(ran, 0, "{runbook} ran without its approval");
             decide.decide(&all[n].0, &admin, true, now_ms()).await.unwrap();
         }
-        until(Duration::from_secs(60), &format!("the job finished: {}", op.log()), || {
-            job(&hub.db, &job_id).0 == "succeeded"
-        })
+        until(
+            Duration::from_secs(60),
+            || format!("the job finished: {}", op.log()),
+            || job(&hub.db, &job_id).0 == "succeeded",
+        )
         .await;
         let order: Vec<String> = hub
             .db
@@ -500,19 +530,23 @@ mod operator {
         assert_eq!(result.reason.as_deref(), Some("required_mounts"), "{result:?}");
         // an assistant job for `patch-failure` is offered to the operator and runs
         let db = hub.db.clone();
-        until(Duration::from_secs(60), &format!("the patch-failure job: {}", op.log()), || {
-            db.readers()
-                .with(|c| {
-                    c.query_row(
-                        "SELECT count(*) FROM jobs j JOIN assistant_transcripts t ON t.job_id = j.id
+        until(
+            Duration::from_secs(60),
+            || format!("the patch-failure job: {}", op.log()),
+            || {
+                db.readers()
+                    .with(|c| {
+                        c.query_row(
+                            "SELECT count(*) FROM jobs j JOIN assistant_transcripts t ON t.job_id = j.id
                          WHERE j.kind = 'assistant' AND j.name = 'patch-failure'",
-                        [],
-                        |r| r.get::<_, i64>(0),
-                    )
-                })
-                .unwrap()
-                > 0
-        })
+                            [],
+                            |r| r.get::<_, i64>(0),
+                        )
+                    })
+                    .unwrap()
+                    > 0
+            },
+        )
         .await;
         let took = failed_at.elapsed();
         eprintln!("offered and running after {took:?}");
