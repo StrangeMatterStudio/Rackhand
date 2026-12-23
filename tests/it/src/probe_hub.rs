@@ -683,10 +683,10 @@ fn containers_listed_within_30s() {
     hub.start();
     hub.first_run();
     // two containers on an engine the machine's helper reads through its socket (read-only calls)
-    let names = [format!("rh-it-web-{}", std::process::id()), format!("rh-it-db-{}", std::process::id())];
+    let names = [format!("rh-it-web-{}", crate::support::run_tag()), format!("rh-it-db-{}", crate::support::run_tag())];
     for n in &names {
         let out = Command::new("docker")
-            .args(["run", "-d", "--name", n, "rackhand-it-systemd", "sleep", "600"])
+            .args(["run", "-d", "--name", n, &crate::support::image_ref("systemd"), "sleep", "600"])
             .output()
             .unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

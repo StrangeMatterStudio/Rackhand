@@ -46,7 +46,7 @@ fn main() -> ExitCode {
         Some("ebpf") => ebpf::run(rest),
         Some("kernels") if rest.first().map(String::as_str) == Some("fetch") => kernels::fetch_all(),
         Some("rootfs") if rest.first().map(String::as_str) == Some("build") => vm::build_rootfs().map(|_| ()),
-        Some("it-images") => tiers::build_it_images(),
+        Some("it-images") => tiers::build_it_images().map(|tag| println!("tag {tag}")),
         Some("lab") => lab::run(rest),
         Some("release") => release::run(rest),
         Some("golden") if rest.first().map(String::as_str) == Some("--update") => vm::run_checked(

@@ -125,12 +125,16 @@ fn fast() -> Result<()> {
     run_checked(cargo().args(["nextest", "run", "--profile", "ci"]))
 }
 
-/// `cargo xtask it-images`: builds every `tests/it/images/<name>/Dockerfile` as `rackhand-it-<name>`.
-pub fn build_it_images() -> Result<()> {
+/// `cargo xtask it-images`: builds every `tests/it/images/<name>/Dockerfile` as `rackhand-it-<name>`, tagged both
+/// `latest` (for running the tests by hand) and with the images' content tag (D221), and returns that tag. A run tests
+/// against the content tag, so a runner VM's daemon can hold other commits' images beside it without either
+/// overwriting the other's.
+pub fn build_it_images() -> Result<String> {
     let images = workspace_root().join("tests/it/images");
     if !images.is_dir() {
-        return Ok(());
+        return Ok("latest".into());
     }
+    let tag = images_tag(&images)?;
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(&images)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.join("Dockerfile").exists())
@@ -138,15 +142,54 @@ pub fn build_it_images() -> Result<()> {
     dirs.sort();
     for dir in dirs {
         let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        println!("building rackhand-it-{name}");
-        run_checked(Command::new("docker").args(["build", "-q", "-t", &format!("rackhand-it-{name}")]).arg(&dir))?;
+        println!("building rackhand-it-{name}:{tag}");
+        run_checked(
+            Command::new("docker")
+                .args([
+                    "build",
+                    "-q",
+                    "-t",
+                    &format!("rackhand-it-{name}:{tag}"),
+                    "-t",
+                    &format!("rackhand-it-{name}:latest"),
+                ])
+                .arg(&dir),
+        )?;
     }
-    Ok(())
+    Ok(tag)
+}
+
+/// The content tag of the integration images: the first 12 hex digits of a SHA-256 over every file under `dir`, by
+/// relative path and contents.
+pub fn images_tag(dir: &std::path::Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_dir() { walk(&path, out)? } else { out.push(path) }
+        }
+        Ok(())
+    }
+    let mut files = Vec::new();
+    walk(dir, &mut files)?;
+    files.sort();
+    let mut hasher = Sha256::new();
+    for file in files {
+        let rel = file.strip_prefix(dir).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+        let body = std::fs::read(&file)?;
+        // lengths first, so no two different sets of files hash the same
+        hasher.update((rel.len() as u64).to_le_bytes());
+        hasher.update(rel.as_bytes());
+        hasher.update((body.len() as u64).to_le_bytes());
+        hasher.update(&body);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().take(6).map(|b| format!("{b:02x}")).collect())
 }
 
 fn it() -> Result<()> {
-    build_it_images()?;
-    run_checked(cargo().args(["nextest", "run", "-p", "rackhand-it", "--profile", "it"]))
+    let tag = build_it_images()?;
+    run_checked(cargo().args(["nextest", "run", "-p", "rackhand-it", "--profile", "it"]).env("RACKHAND_IT_TAG", tag))
 }
 
 /// Builds a package's test binaries and returns their paths.
@@ -389,5 +432,34 @@ mod tests {
             assert!(err.contains(name), "`{err}` should name tier `{name}`");
         }
         assert_eq!(Tier::parse("ebpf").unwrap(), Tier::Ebpf);
+    }
+
+    #[test]
+    fn images_tag_follows_the_image_files() {
+        let base = std::env::temp_dir().join(format!("rackhand-images-tag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let make = |name: &str, files: &[(&str, &str)]| {
+            let dir = base.join(name);
+            for (path, body) in files {
+                let p = dir.join(path);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, body).unwrap();
+            }
+            dir
+        };
+        let a = make("a", &[("sshd/Dockerfile", "FROM debian:12-slim\n"), ("web/Dockerfile", "FROM alpine:3.20\n")]);
+        let same =
+            make("same", &[("web/Dockerfile", "FROM alpine:3.20\n"), ("sshd/Dockerfile", "FROM debian:12-slim\n")]);
+        let edited =
+            make("edited", &[("sshd/Dockerfile", "FROM debian:13-slim\n"), ("web/Dockerfile", "FROM alpine:3.20\n")]);
+        let moved =
+            make("moved", &[("sshd/Dockerfile", "FROM alpine:3.20\n"), ("web/Dockerfile", "FROM debian:12-slim\n")]);
+        let tag = images_tag(&a).unwrap();
+        assert_eq!(tag.len(), 12, "{tag}");
+        assert!(tag.bytes().all(|b| b.is_ascii_hexdigit()), "{tag}");
+        assert_eq!(images_tag(&same).unwrap(), tag, "the same files in another order");
+        assert_ne!(images_tag(&edited).unwrap(), tag, "an edited Dockerfile");
+        assert_ne!(images_tag(&moved).unwrap(), tag, "the same contents under other names");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

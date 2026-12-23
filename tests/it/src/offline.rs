@@ -113,7 +113,7 @@ struct Network {
 
 impl Network {
     fn internal() -> Network {
-        let name = format!("rackhand-it-offline-{}", std::process::id());
+        let name = format!("rackhand-it-offline-{}", crate::support::run_tag());
         let _ = docker(&["network", "rm", &name]);
         let out = docker(&["network", "create", "--internal", &name]);
         assert!(out.status.success(), "docker network create: {}", text(&out));

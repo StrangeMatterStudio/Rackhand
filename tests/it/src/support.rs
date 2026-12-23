@@ -166,12 +166,12 @@ impl Container {
     }
 
     pub fn start_with(image: &str, extra: &[&str]) -> Container {
-        let name = format!("rackhand-it-{image}-{}-{}", std::process::id(), ulid_like());
+        let name = format!("rackhand-it-{image}-{}-{}", run_tag(), ulid_like());
         let out = Command::new("docker")
             .args(["run", "-d", "--name", &name])
             .args(network_args(extra, own_network()))
             .args(extra)
-            .arg(format!("rackhand-it-{image}"))
+            .arg(image_ref(image))
             .output();
         let out = out.unwrap_or_else(|e| panic!("docker run: {e}"));
         assert!(
@@ -253,6 +253,30 @@ impl Drop for Container {
 
 fn ulid_like() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+}
+
+/// The integration image `name` at the tag `cargo xtask it-images` gave it (D221): `RACKHAND_IT_TAG`, which `ci it`
+/// sets to the images' content tag, or `latest` when run by hand.
+pub fn image_ref(name: &str) -> String {
+    image_ref_with(name, std::env::var("RACKHAND_IT_TAG").ok().as_deref())
+}
+
+fn image_ref_with(name: &str, tag: Option<&str>) -> String {
+    let tag = tag.filter(|t| !t.is_empty()).unwrap_or("latest");
+    format!("rackhand-it-{name}:{tag}")
+}
+
+/// A random tag for this test process, for the names of the Docker objects it makes (D221). A process id is not
+/// enough: every runner container has its own process ids, and runners share one Docker daemon.
+pub fn run_tag() -> &'static str {
+    use std::hash::{BuildHasher, Hasher};
+    static TAG: OnceLock<String> = OnceLock::new();
+    TAG.get_or_init(|| {
+        // RandomState is seeded from the operating system's random source once per process
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(ulid_like());
+        format!("{:012x}", h.finish() & 0xffff_ffff_ffff)
+    })
 }
 
 /// Where the test process sits relative to the Docker daemon its containers run on (D223). On the daemon's own host
@@ -405,6 +429,22 @@ mod placement_tests {
 
     fn own() -> OwnNetwork {
         OwnNetwork { name: "runners".into(), ip: "172.18.0.6".into() }
+    }
+
+    #[test]
+    fn image_ref_follows_the_tag_and_defaults_to_latest() {
+        assert_eq!(image_ref_with("systemd", None), "rackhand-it-systemd:latest");
+        assert_eq!(image_ref_with("systemd", Some("3f9a2c1b0d4e")), "rackhand-it-systemd:3f9a2c1b0d4e");
+        assert_eq!(image_ref_with("systemd", Some("")), "rackhand-it-systemd:latest");
+    }
+
+    #[test]
+    fn run_tag_is_random_hex_and_fixed_for_the_process() {
+        let tag = run_tag();
+        assert_eq!(tag.len(), 12, "{tag}");
+        assert!(tag.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "{tag}");
+        assert_eq!(run_tag(), tag);
+        assert!(!tag.contains(&std::process::id().to_string()), "{tag} is built from the process id");
     }
 
     #[test]
