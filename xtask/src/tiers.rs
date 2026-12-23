@@ -274,23 +274,38 @@ pub fn build_it_images() -> Result<String> {
         .filter(|p| p.join("Dockerfile").exists())
         .collect();
     dirs.sort();
-    for dir in dirs {
-        let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        println!("building rackhand-it-{name}:{tag}");
-        run_checked(
-            Command::new("docker")
-                .args([
-                    "build",
-                    "-q",
-                    "-t",
-                    &format!("rackhand-it-{name}:{tag}"),
-                    "-t",
-                    &format!("rackhand-it-{name}:latest"),
-                ])
-                .arg(&dir),
-        )?;
+    let names: Vec<String> =
+        dirs.iter().map(|d| d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).collect();
+    let present = |image: &str| {
+        Command::new("docker")
+            .args(["image", "inspect", image])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let missing = images_to_build(&names, &tag, present);
+    for (dir, name) in dirs.iter().zip(&names) {
+        let image = format!("rackhand-it-{name}:{tag}");
+        if missing.contains(name) {
+            println!("building {image}");
+            run_checked(
+                Command::new("docker")
+                    .args(["build", "-q", "-t", &image, "-t", &format!("rackhand-it-{name}:latest")])
+                    .arg(dir),
+            )?;
+        } else {
+            println!("{image} is here");
+            run_checked(Command::new("docker").args(["tag", &image, &format!("rackhand-it-{name}:latest")]))?;
+        }
     }
     Ok(tag)
+}
+
+/// The images to build: those whose content tag this Docker host doesn't have yet. The tag follows every image file,
+/// so an image under it was built from these same files.
+fn images_to_build(names: &[String], tag: &str, present: impl Fn(&str) -> bool) -> Vec<String> {
+    names.iter().filter(|name| !present(&format!("rackhand-it-{name}:{tag}"))).cloned().collect()
 }
 
 /// The content tag of the integration images: the first 12 hex digits of a SHA-256 over every file under `dir`, by
@@ -641,6 +656,15 @@ mod tests {
     #[test]
     fn unit_leaves_only_the_release_builds_to_builds() {
         assert_eq!(unit_filter(), format!("not ({RELEASE_BUILDS})"));
+    }
+
+    #[test]
+    fn only_images_this_host_lacks_are_built() {
+        let names: Vec<String> = ["sshd", "systemd", "web"].iter().map(|s| s.to_string()).collect();
+        let here = ["rackhand-it-sshd:0123456789ab", "rackhand-it-web:ffffffffffff"];
+        let build = images_to_build(&names, "0123456789ab", |image| here.contains(&image));
+        assert_eq!(build, ["systemd", "web"], "web is here only under another tag");
+        assert!(images_to_build(&names, "0123456789ab", |_| true).is_empty());
     }
 
     #[test]
