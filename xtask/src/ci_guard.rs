@@ -22,6 +22,7 @@ pub const NIGHTLY: &str = "(github.event_name == 'schedule' || github.event_name
 /// Runner label set to the repository variable that says such a runner exists (T04).
 const LABEL_VARS: &[(&str, &str)] = &[
     ("sm-linux", "RACKHAND_CI_LINUX"),
+    ("sm-linux-docker", "RACKHAND_CI_DOCKER"),
     ("sm-linux-docker-large", "RACKHAND_CI_DOCKER"),
     ("sm-linux-kvm", "RACKHAND_CI_KVM"),
 ];
@@ -153,6 +154,101 @@ pub fn check_triggers(text: &str) -> Vec<String> {
         problems.push(format!("ci.yml: `concurrency.cancel-in-progress` must be `${{{{ {CANCEL_PULL_REQUESTS} }}}}`"));
     }
     problems
+}
+
+/// The CI parts (design 0003) that together run `ci fast`, `ci win` and `ci it`: each must be run by a job of ci.yml.
+pub const PARTS: &[&str] = &["ci lint", "ci clippy", "ci unit", "ci builds", "ci it-build"];
+
+/// That ci.yml runs every part, and that each integration matrix covers its tier: `--partition
+/// count:${{ matrix.shard }}/N` with `matrix.shard` exactly 1 to N, and `fail-fast` on, for both the timed tests and
+/// the rest.
+pub fn check_shards(text: &str) -> Vec<String> {
+    let Ok(docs) = YamlLoader::load_from_str(text) else { return vec!["ci.yml doesn't parse".into()] };
+    let Some(jobs) = docs.first().and_then(|d| d["jobs"].as_hash()) else { return vec!["ci.yml has no jobs".into()] };
+    let mut problems = Vec::new();
+    let mut runs_all = String::new();
+    let (mut timed, mut rest) = (false, false);
+    for (name, job) in jobs {
+        let name = name.as_str().unwrap_or("?");
+        let runs: Vec<&str> = job["steps"]
+            .as_vec()
+            .map(|steps| steps.iter().filter_map(|s| s["run"].as_str()).collect())
+            .unwrap_or_default();
+        for run in runs {
+            runs_all.push_str(run);
+            runs_all.push('\n');
+            let Some(at) = run.find("ci it ") else { continue };
+            let args = normalize(&run[at..]);
+            let Some(partition) = args.split("--partition ").nth(1) else {
+                problems.push(format!("ci.yml: job `{name}` runs `ci it` without `--partition`"));
+                continue;
+            };
+            let shards = partition
+                .strip_prefix("count:${{ matrix.shard }}/")
+                .and_then(|n| n.split_whitespace().next())
+                .and_then(|n| n.parse::<i64>().ok());
+            let Some(total) = shards else {
+                problems.push(format!(
+                    "ci.yml: job `{name}`: the partition must be `count:${{{{ matrix.shard }}}}/N`, not `{partition}`"
+                ));
+                continue;
+            };
+            let matrix: Vec<i64> = job["strategy"]["matrix"]["shard"]
+                .as_vec()
+                .map(|v| v.iter().filter_map(Yaml::as_i64).collect())
+                .unwrap_or_default();
+            if matrix != (1..=total).collect::<Vec<_>>() {
+                problems.push(format!("ci.yml: job `{name}`: `matrix.shard` must be 1 to {total}, not {matrix:?}"));
+            }
+            if job["strategy"]["fail-fast"].as_bool() != Some(true) {
+                problems.push(format!("ci.yml: job `{name}`: `strategy.fail-fast` must be true"));
+            }
+            if args.contains("--timed") { timed = true } else { rest = true }
+        }
+    }
+    for part in PARTS {
+        if !runs_all.lines().any(|l| normalize(l).contains(&format!("{part} ")) || normalize(l).ends_with(part)) {
+            problems.push(format!("ci.yml: no job runs `cargo xtask {part}`"));
+        }
+    }
+    if !timed {
+        problems.push("ci.yml: no job runs the timed integration tests (`ci it --timed`)".into());
+    }
+    if !rest {
+        problems.push("ci.yml: no job runs the integration tests outside the timed group (`ci it`)".into());
+    }
+    problems
+}
+
+/// That `TIMED`, which `ci it --timed` runs and `ci it` leaves out, is exactly the `timed` group of the `it` profile
+/// in `.config/nextest.toml`.
+pub fn check_timed_group(nextest_toml: &str) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let terms = |filter: &str| -> BTreeSet<String> { filter.split('|').map(|t| t.trim().to_string()).collect() };
+    let Ok(config) = nextest_toml.parse::<toml::Table>() else {
+        return vec![".config/nextest.toml doesn't parse".into()];
+    };
+    let overrides = config
+        .get("profile")
+        .and_then(|p| p.get("it"))
+        .and_then(|p| p.get("overrides"))
+        .and_then(|o| o.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let group: BTreeSet<String> = overrides
+        .iter()
+        .filter(|o| o.get("test-group").and_then(|g| g.as_str()) == Some("timed"))
+        .filter_map(|o| o.get("filter").and_then(|f| f.as_str()))
+        .flat_map(terms)
+        .collect();
+    let timed = terms(crate::tiers::TIMED);
+    if group == timed {
+        Vec::new()
+    } else {
+        vec![format!(
+            "tiers::TIMED is {timed:?} but the `timed` group of the `it` profile is {group:?}: keep them the same"
+        )]
+    }
 }
 
 fn normalize(s: &str) -> String {
@@ -357,7 +453,10 @@ pub fn run() -> Result<()> {
     let ci = parse_workflow(&std::fs::read_to_string(root.join(".github/workflows/ci.yml"))?)?;
     let hosted = parse_workflow(&std::fs::read_to_string(root.join(".github/workflows/ci-github-hosted.yml"))?)?;
     let mut problems = check_self_hosted_jobs(&ci);
-    problems.extend(check_triggers(&std::fs::read_to_string(root.join(".github/workflows/ci.yml"))?));
+    let ci_text = std::fs::read_to_string(root.join(".github/workflows/ci.yml"))?;
+    problems.extend(check_triggers(&ci_text));
+    problems.extend(check_shards(&ci_text));
+    problems.extend(check_timed_group(&std::fs::read_to_string(root.join(".config/nextest.toml"))?));
     problems.extend(check_hosted_jobs(&hosted));
     problems.extend(check_release_workflow(&std::fs::read_to_string(root.join(".github/workflows/release.yml"))?));
 
@@ -564,6 +663,12 @@ mod tests {
     }
 
     #[test]
+    fn ci_runs_every_part_and_its_shards_cover_the_tiers() {
+        let text = std::fs::read_to_string(crate::workspace_root().join(".github/workflows/ci.yml")).unwrap();
+        assert_eq!(check_shards(&text), Vec::<String>::new());
+    }
+
+    #[test]
     fn push_to_every_branch_or_cancelling_main_is_reported() {
         let jobs = "jobs: {}\n";
         let good = "on:\n  push:\n    branches: [main]\n  pull_request:\nconcurrency:\n  group: x\n  \
@@ -708,5 +813,54 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(rustup_home.join("runs")).unwrap().lines().count(), 3);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const SHARDED: &str = r#"
+jobs:
+  lint: { runs-on: x, steps: [ { run: "cargo xtask ci lint" } ] }
+  clippy: { runs-on: x, steps: [ { run: "cargo xtask ci clippy" } ] }
+  unit: { runs-on: x, steps: [ { run: "cargo xtask ci unit" } ] }
+  builds: { runs-on: x, steps: [ { run: "cargo xtask ci builds" } ] }
+  it-build: { runs-on: x, steps: [ { run: "cargo xtask ci it-build /cache/it" } ] }
+  it:
+    runs-on: x
+    strategy: { fail-fast: true, matrix: { shard: [1, 2, 3] } }
+    steps: [ { run: "./it/xtask ci it --archive it/it.tar.zst --bins it/bins --partition count:${{ matrix.shard }}/3" } ]
+  it-timed:
+    runs-on: x
+    strategy: { fail-fast: true, matrix: { shard: [1, 2] } }
+    steps: [ { run: "./it/xtask ci it --archive it/it.tar.zst --bins it/bins --timed --partition count:${{ matrix.shard }}/2" } ]
+"#;
+
+    #[test]
+    fn shards_that_miss_tests_or_a_part_are_reported() {
+        assert_eq!(check_shards(SHARDED), Vec::<String>::new());
+        let cases = [
+            ("no unit job", SHARDED.replace("cargo xtask ci unit", "echo")),
+            ("a shard missing", SHARDED.replace("shard: [1, 2, 3]", "shard: [1, 3]")),
+            ("a fixed partition", SHARDED.replace("count:${{ matrix.shard }}/2", "count:1/2")),
+            ("no timed job", SHARDED.replace(" --timed", "")),
+            (
+                "fail-fast off",
+                SHARDED.replace(
+                    "{ fail-fast: true, matrix: { shard: [1, 2, 3] } }",
+                    "{ fail-fast: false, matrix: { shard: [1, 2, 3] } }",
+                ),
+            ),
+        ];
+        for (what, text) in cases {
+            assert!(!check_shards(&text).is_empty(), "{what} was not reported");
+        }
+    }
+
+    #[test]
+    fn the_timed_filter_is_the_nextest_timed_group() {
+        let real = std::fs::read_to_string(workspace_root().join(".config/nextest.toml")).unwrap();
+        assert_eq!(check_timed_group(&real), Vec::<String>::new());
+        let more = real.replace("filter = 'test(offline::)'", "filter = 'test(offline::) | test(soak::)'");
+        assert!(!check_timed_group(&more).is_empty(), "a test added to the timed group was not reported");
+        let fewer =
+            real.replace("test(probe_hub::) | test(callouts::) | test(checks::)", "test(probe_hub::) | test(checks::)");
+        assert!(!check_timed_group(&fewer).is_empty(), "a test taken out of the timed group was not reported");
     }
 }

@@ -18,6 +18,11 @@ pub enum Tier {
     Perf,
     Live,
     Release,
+    Lint,
+    Clippy,
+    Unit,
+    Builds,
+    ItBuild,
 }
 
 const TIERS: &[(&str, Tier, &str)] = &[
@@ -29,6 +34,16 @@ const TIERS: &[(&str, Tier, &str)] = &[
     ("perf", Tier::Perf, "soak, load and fill tests"),
     ("live", Tier::Live, "the built product in the local lab (--target local) or the real lab (--target real)"),
     ("release", Tier::Release, "static artifacts and a commit built twice in two places with the same hashes"),
+    // the parts CI runs side by side (design 0003); together they are `fast`, `win` and `it`
+    ("lint", Tier::Lint, "CI: fmt and cargo deny, no build"),
+    ("clippy", Tier::Clippy, "CI: clippy, dependency rules and the workflow guards"),
+    ("unit", Tier::Unit, "CI: the fast tier's tests but the release builds"),
+    ("builds", Tier::Builds, "CI: the Windows tier and the release build tests"),
+    (
+        "it-build",
+        Tier::ItBuild,
+        "CI: the integration tests' archive and binaries, for `ci it --archive` (it-build <dir>)",
+    ),
 ];
 
 impl Tier {
@@ -53,13 +68,18 @@ pub fn run(args: &[String]) -> Result<()> {
     let name = args.first().context("usage: cargo xtask ci <tier>")?;
     match Tier::parse(name)? {
         Tier::Fast => fast(),
-        Tier::It => it(),
+        Tier::It => it(&args[1..]),
         Tier::Net => net(&args[1..]),
         Tier::Ebpf => ebpf(&args[1..]),
         Tier::Win => win(),
         Tier::Perf => perf(),
         Tier::Live => live(&args[1..]),
         Tier::Release => release(),
+        Tier::Lint => lint(),
+        Tier::Clippy => clippy(),
+        Tier::Unit => unit(),
+        Tier::Builds => builds(),
+        Tier::ItBuild => it_build(&args[1..]),
     }
 }
 
@@ -125,6 +145,120 @@ fn fast() -> Result<()> {
     run_checked(cargo().args(["nextest", "run", "--profile", "ci"]))
 }
 
+/// The tests of the `ci` profile that build the hub themselves, in release mode: compile work, run by `ci builds`, and
+/// left out of `ci unit`.
+pub const RELEASE_BUILDS: &str = "package(rackhand-release) & binary(release_build)";
+
+/// The integration tests that run one at a time (the `timed` group in `.config/nextest.toml`): `ci it --timed` runs
+/// them, and `ci it` without `--timed` everything else. `ci-guard` checks the two say the same.
+pub const TIMED: &str = "test(probe_hub::) | test(callouts::) | test(checks::) | test(offline::)";
+
+fn lint() -> Result<()> {
+    run_checked(cargo().args(["fmt", "--all", "--check"]))?;
+    run_checked(cargo().args(["deny", "--log-level", "error", "check"]))
+}
+
+fn clippy() -> Result<()> {
+    run_checked(cargo().args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))?;
+    crate::arch::run(&workspace_root())?;
+    crate::ci_guard::run()
+}
+
+fn unit() -> Result<()> {
+    run_checked(cargo().args(["nextest", "run", "--profile", "ci", "-E"]).arg(unit_filter()))
+}
+
+fn builds() -> Result<()> {
+    win()?;
+    run_checked(cargo().args(["nextest", "run", "--profile", "ci", "-E", RELEASE_BUILDS]))
+}
+
+/// What `ci unit` runs: the `ci` profile's tests but the release builds.
+pub fn unit_filter() -> String {
+    format!("not ({RELEASE_BUILDS})")
+}
+
+/// `ci it-build <dir>`: what the integration shards need, in `<dir>`: the archive of the integration tests
+/// (`it.tar.zst`), every binary they use (`bins/`), and the `xtask` and `cargo-nextest` that run them, so a shard needs
+/// Docker and no toolchain.
+fn it_build(args: &[String]) -> Result<()> {
+    let dir = PathBuf::from(args.first().context("usage: cargo xtask ci it-build <dir>")?);
+    std::fs::create_dir_all(&dir)?;
+    run_checked(
+        cargo().args(["nextest", "archive", "-p", "rackhand-it", "--archive-file"]).arg(dir.join("it.tar.zst")),
+    )?;
+    crate::it_bins::run(&[dir.join("bins").to_string_lossy().into_owned()])?;
+    std::fs::copy(std::env::current_exe()?, dir.join("xtask"))?;
+    let nextest = which("cargo-nextest").context("cargo-nextest is not on PATH")?;
+    std::fs::copy(nextest, dir.join("cargo-nextest"))?;
+    Ok(())
+}
+
+fn which(bin: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(bin)).find(|p| p.is_file())
+}
+
+/// `ci it [--archive <file> --bins <dir>] [--partition <p>] [--timed]`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ItOptions {
+    pub archive: Option<PathBuf>,
+    pub bins: Option<PathBuf>,
+    pub partition: Option<String>,
+    pub timed: bool,
+}
+
+impl ItOptions {
+    pub fn parse(args: &[String]) -> Result<ItOptions> {
+        let mut opts = ItOptions::default();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let mut value = || args.next().with_context(|| format!("`ci it {arg}` needs a value"));
+            match arg.as_str() {
+                "--archive" => opts.archive = Some(value()?.into()),
+                "--bins" => opts.bins = Some(value()?.into()),
+                "--partition" => opts.partition = Some(value()?.clone()),
+                "--timed" => opts.timed = true,
+                other => {
+                    bail!("unknown option `{other}` for ci it (--archive <file> --bins <dir> --partition <p> --timed)")
+                }
+            }
+        }
+        Ok(opts)
+    }
+
+    /// The tests these options select, as a nextest filter; `None` for the whole tier.
+    pub fn filter(&self) -> Option<String> {
+        if self.timed {
+            Some(TIMED.to_string())
+        } else if self.partition.is_some() || self.archive.is_some() {
+            Some(format!("not ({TIMED})"))
+        } else {
+            None
+        }
+    }
+
+    /// The `nextest run` arguments, after `nextest run` (from the archive when there is one).
+    pub fn nextest_args(&self, root: &std::path::Path) -> Vec<String> {
+        let mut args: Vec<String> = match &self.archive {
+            Some(archive) => vec![
+                "--archive-file".into(),
+                archive.to_string_lossy().into_owned(),
+                "--workspace-remap".into(),
+                root.to_string_lossy().into_owned(),
+            ],
+            None => vec!["-p".into(), "rackhand-it".into()],
+        };
+        args.extend(["--profile".into(), "it".into()]);
+        if let Some(p) = &self.partition {
+            args.extend(["--partition".into(), p.clone()]);
+        }
+        if let Some(f) = self.filter() {
+            args.extend(["-E".into(), f]);
+        }
+        args
+    }
+}
+
 /// `cargo xtask it-images`: builds every `tests/it/images/<name>/Dockerfile` as `rackhand-it-<name>`, tagged both
 /// `latest` (for running the tests by hand) and with the images' content tag (D221), and returns that tag. A run tests
 /// against the content tag, so a runner VM's daemon can hold other commits' images beside it without either
@@ -187,9 +321,23 @@ pub fn images_tag(dir: &std::path::Path) -> Result<String> {
     Ok(digest.iter().take(6).map(|b| format!("{b:02x}")).collect())
 }
 
-fn it() -> Result<()> {
+fn it(args: &[String]) -> Result<()> {
+    let opts = ItOptions::parse(args)?;
     let tag = build_it_images()?;
-    run_checked(cargo().args(["nextest", "run", "-p", "rackhand-it", "--profile", "it"]).env("RACKHAND_IT_TAG", tag))
+    let root = workspace_root();
+    let mut cmd = match &opts.archive {
+        // a shard: the nextest from the it-build artifact, beside the archive; no cargo
+        Some(archive) => {
+            let beside = archive.with_file_name("cargo-nextest");
+            Command::new(if beside.is_file() { beside } else { PathBuf::from("cargo-nextest") })
+        }
+        None => cargo(),
+    };
+    cmd.args(["nextest", "run"]).args(opts.nextest_args(&root)).current_dir(&root).env("RACKHAND_IT_TAG", tag);
+    if let Some(bins) = &opts.bins {
+        cmd.env("RACKHAND_IT_BINS", std::path::absolute(bins)?);
+    }
+    run_checked(&mut cmd)
 }
 
 /// Builds a package's test binaries and returns their paths.
@@ -428,10 +576,71 @@ mod tests {
     #[test]
     fn unknown_tier_fails_with_list_of_tiers() {
         let err = Tier::parse("nope").unwrap_err().to_string();
-        for name in ["fast", "it", "net", "ebpf", "win", "perf", "release"] {
+        for name in
+            ["fast", "it", "net", "ebpf", "win", "perf", "release", "lint", "clippy", "unit", "builds", "it-build"]
+        {
             assert!(err.contains(name), "`{err}` should name tier `{name}`");
         }
         assert_eq!(Tier::parse("ebpf").unwrap(), Tier::Ebpf);
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn it_shards_split_the_tier_by_the_timed_group() {
+        let shard = ItOptions::parse(&strings(&[
+            "--archive",
+            "/a/it.tar.zst",
+            "--bins",
+            "/a/bins",
+            "--partition",
+            "count:2/3",
+        ]))
+        .unwrap();
+        assert_eq!(
+            shard,
+            ItOptions {
+                archive: Some("/a/it.tar.zst".into()),
+                bins: Some("/a/bins".into()),
+                partition: Some("count:2/3".into()),
+                timed: false
+            }
+        );
+        assert_eq!(shard.filter().as_deref(), Some(format!("not ({TIMED})").as_str()));
+        assert_eq!(
+            shard.nextest_args(std::path::Path::new("/src")),
+            strings(&[
+                "--archive-file",
+                "/a/it.tar.zst",
+                "--workspace-remap",
+                "/src",
+                "--profile",
+                "it",
+                "--partition",
+                "count:2/3",
+                "-E",
+                &format!("not ({TIMED})"),
+            ])
+        );
+        let timed = ItOptions::parse(&strings(&["--partition", "count:1/2", "--timed"])).unwrap();
+        assert_eq!(timed.filter().as_deref(), Some(TIMED));
+        assert_eq!(
+            timed.nextest_args(std::path::Path::new("/src")),
+            strings(&["-p", "rackhand-it", "--profile", "it", "--partition", "count:1/2", "-E", TIMED])
+        );
+        // the whole tier, as before
+        let all = ItOptions::parse(&[]).unwrap();
+        assert_eq!(all.filter(), None);
+        assert_eq!(all.nextest_args(std::path::Path::new("/src")), strings(&["-p", "rackhand-it", "--profile", "it"]));
+        assert!(ItOptions::parse(&strings(&["--archive"])).is_err());
+        assert!(ItOptions::parse(&strings(&["--shard", "1"])).is_err());
+    }
+
+    #[test]
+    fn unit_leaves_only_the_release_builds_to_builds() {
+        assert_eq!(unit_filter(), format!("not ({RELEASE_BUILDS})"));
     }
 
     #[test]
