@@ -1,0 +1,25 @@
+# 0003 Parallel CI: plan
+
+Design: [design.md](design.md). Task: TOOLS-487. Branch: `design/0001-architecture` (pull request 2). Ten steps,
+fixed. Each step is tested first where it changes code (the test is seen failing before the change), committed and
+pushed when verified. CI runs only on the maintainers' self-hosted runners.
+
+Local runs are in WSL Ubuntu from this checkout. The integration tests need the Docker daemon there; the KVM tiers
+are checked in CI.
+
+| Step | What | Tests and verification | Status |
+| --- | --- | --- | --- |
+| S1 | Read the `it` rerun (run 51177473841 attempt 2) and fix every real failure | Each failure reproduced locally first, then the fix, then `cargo nextest run -p rackhand-it -E 'test(<name>)'` passes; a failure that is the runner's, not the code's, is recorded with its evidence | |
+| S2 | Triggers and concurrency (D218): `push` to `main` only, `pull_request`, schedule, manual; cancel older runs only for pull requests | `cargo xtask ci-guard` with a new test that a push to a branch other than `main` starts no job and a pull request does; `actionlint` | |
+| S3 | Pinned prebuilt cargo-nextest and cargo-deny (D219) | A test that `setup-toolchain.sh` refuses an archive whose SHA-256 differs; in a clean `ubuntu:24.04` container without sudo the script installs both and `cargo nextest --version` and `cargo deny --version` print the pinned versions | |
+| S4 | Per-run integration image tags (D221) | Unit test: the image name follows `RACKHAND_IT_TAG` and defaults to `latest`; `cargo xtask it-images --tag t1` and `--tag t2` side by side, then one integration test against each | |
+| S5 | Prebuilt integration binaries (D220): `cargo xtask it-bins --out <dir>` and `support.rs` using `RACKHAND_IT_BINS` | Unit tests: a prebuilt binary is used without building; with `RACKHAND_IT_BINS` set, a binary missing from it fails the test naming the missing build; the whole integration tier from an archive and prebuilt binaries passes the same tests as `cargo xtask ci it` | |
+| S6 | xtask entry points: `ci lint`, `ci clippy`, `ci unit`, `ci it-build`, `ci it --archive <file> --partition <p> [--timed]`, and a coverage check in `ci-guard` | Test first: a test the shard filters would miss is reported by `ci-guard`; the filters' union equals today's `ci fast` plus `ci it` test lists (`cargo nextest list`) | |
+| S7 | The workflow: jobs per design section 4, the artifact, `fail-fast`, the run cancel on a failed test job, line-tables-only debug info | `cargo xtask ci-guard` (fork guard, runner gates and checkout first on every job, the new jobs in the fixtures), `actionlint` | |
+| S8 | Push and measure; set the shard counts M and K from measured times; balance | Running time per job from the run's job and step times; every integration shard at or under about 5 minutes of test time except the listed real-clock tests | |
+| S9 | Turn on the KVM tiers: `RACKHAND_CI_KVM=true` (approved); split `net` or `ebpf` if over 5 minutes of test time | `net` and `ebpf` green on the PR head; their running times recorded | |
+| S10 | Prove and report: two green runs, a deliberate format error (failed in minutes, the rest cancelled, then reverted), the before-and-after table | Design section 7 filled in; the table on TOOLS-487 and in the PR description; PR 2 left for the owner to approve | |
+
+## Deviations
+
+Recorded here as they happen, with the date and why.

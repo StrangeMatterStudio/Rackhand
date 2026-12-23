@@ -169,6 +169,7 @@ impl Container {
         let name = format!("rackhand-it-{image}-{}-{}", std::process::id(), ulid_like());
         let out = Command::new("docker")
             .args(["run", "-d", "--name", &name])
+            .args(network_args(extra, own_network()))
             .args(extra)
             .arg(format!("rackhand-it-{image}"))
             .output();
@@ -209,20 +210,25 @@ impl Container {
         child.wait_with_output().unwrap_or_else(|e| panic!("docker exec: {e}"))
     }
 
-    /// The container's address and its network's gateway (the address the host connects from).
+    /// The container's address and the test process's address as the container sees it (where the test connects
+    /// from and serves on): its network's gateway when the test runs on the Docker host, or the test process's own
+    /// address when it runs in a container on the same network (D223).
     pub fn ip_and_gateway(&self) -> (String, String) {
         let out = Command::new("docker")
             .args([
                 "inspect",
                 "-f",
-                "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{.Gateway}}{{end}}",
+                "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{$v.IPAddress}} {{$v.Gateway}}{{end}}",
                 &self.name,
             ])
             .output()
             .unwrap_or_else(|e| panic!("docker inspect: {e}"));
         let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let (ip, gw) = text.split_once(' ').unwrap_or_else(|| panic!("no address: {text}"));
-        (ip.to_string(), gw.to_string())
+        let mut parts = text.split(' ');
+        let (Some(network), Some(ip), Some(gw)) = (parts.next(), parts.next(), parts.next()) else {
+            panic!("no address: {text}")
+        };
+        (ip.to_string(), host_address(network, gw, own_network()))
     }
 
     /// Starts a command as `user` in the background (`docker exec -d`); it lives until it ends or is killed.
@@ -247,6 +253,82 @@ impl Drop for Container {
 
 fn ulid_like() -> u128 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+}
+
+/// Where the test process sits relative to the Docker daemon its containers run on (D223). On the daemon's own host
+/// (a developer machine) containers go on the default bridge and reach the test process at their network's gateway.
+/// Inside a container on that daemon (a CI runner) the default bridge is isolated from the test process's network and
+/// its gateway is the daemon's host, so containers go on the test process's own network and reach it at its address
+/// there. `None` on the daemon's host.
+fn own_network() -> Option<&'static OwnNetwork> {
+    static OWN: OnceLock<Option<OwnNetwork>> = OnceLock::new();
+    OWN.get_or_init(|| {
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let id = container_id_from_mountinfo(&mountinfo)
+            .or_else(|| std::fs::read_to_string("/etc/hostname").ok().map(|h| h.trim().to_string()))?;
+        let out = Command::new("docker")
+            .args([
+                "inspect",
+                "-f",
+                "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{$v.IPAddress}}\n{{end}}",
+                &id,
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        own_network_from_inspect(&String::from_utf8_lossy(&out.stdout))
+    })
+    .as_ref()
+}
+
+/// The test process's network on the daemon and its address there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnNetwork {
+    name: String,
+    ip: String,
+}
+
+/// The id of the container this process runs in, from the bind mounts Docker gives every container (`hostname`,
+/// `hosts`, `resolv.conf` under `.../containers/<id>/`).
+fn container_id_from_mountinfo(mountinfo: &str) -> Option<String> {
+    mountinfo.lines().find_map(|line| {
+        let root = line.split_whitespace().nth(3)?;
+        let (_, rest) = root.split_once("/containers/")?;
+        let id = rest.split('/').next()?;
+        (id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_string())
+    })
+}
+
+/// The first network with an address in `docker inspect`'s `<name> <ip>` lines.
+fn own_network_from_inspect(text: &str) -> Option<OwnNetwork> {
+    text.lines().find_map(|line| {
+        let (name, ip) = line.trim().split_once(' ')?;
+        let ip = ip.trim();
+        (!name.is_empty() && !ip.is_empty()).then(|| OwnNetwork { name: name.to_string(), ip: ip.to_string() })
+    })
+}
+
+/// The `docker run` network arguments for a test container: none on the daemon's host, or when the test names its
+/// own network; otherwise the test process's network.
+fn network_args(extra: &[&str], own: Option<&OwnNetwork>) -> Vec<String> {
+    let names_one = extra
+        .iter()
+        .any(|a| matches!(*a, "--network" | "--net") || a.starts_with("--network=") || a.starts_with("--net="));
+    match own {
+        Some(own) if !names_one => vec!["--network".to_string(), own.name.clone()],
+        _ => Vec::new(),
+    }
+}
+
+/// The address a container on `network` reaches the test process at: the test process's own address when the
+/// container is on its network, else the network's gateway.
+fn host_address(network: &str, gateway: &str, own: Option<&OwnNetwork>) -> String {
+    match own {
+        Some(own) if own.name == network => own.ip.clone(),
+        _ => gateway.to_string(),
+    }
 }
 
 /// A static musl binary built with `features` and told it is `version` (`RACKHAND_PROBE_VERSION`, which a `lab-build` of
@@ -313,4 +395,58 @@ pub fn binary_versioned(package: &str, bin: &str, features: &str, var: &str, ver
     std::fs::copy(&built, &copy).unwrap_or_else(|e| panic!("copying {bin}: {e}"));
     cache.insert(key, copy.clone());
     copy
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+
+    const ID: &str = "0c6c160b0232496eb909d4490f70bae7c49df49e32ff8df86258d2c0439980aa";
+
+    fn own() -> OwnNetwork {
+        OwnNetwork { name: "runners".into(), ip: "172.18.0.6".into() }
+    }
+
+    #[test]
+    fn container_id_read_from_dockers_bind_mounts() {
+        let mountinfo = format!(
+            "1290 1270 0:52 / / rw,relatime master:1 - overlay overlay rw\n\
+             1301 1290 8:3 /var/lib/docker/containers/{ID}/resolv.conf /etc/resolv.conf rw,relatime - ext4 /dev/sda3 rw\n\
+             1302 1290 8:3 /var/lib/docker/containers/{ID}/hostname /etc/hostname rw,relatime - ext4 /dev/sda3 rw\n"
+        );
+        assert_eq!(container_id_from_mountinfo(&mountinfo).as_deref(), Some(ID));
+    }
+
+    #[test]
+    fn no_container_id_on_the_daemons_host() {
+        let mountinfo = "22 1 8:3 / / rw,relatime shared:1 - ext4 /dev/sda3 rw\n\
+                         25 22 0:23 / /proc rw,nosuid shared:12 - proc proc rw\n";
+        assert_eq!(container_id_from_mountinfo(mountinfo), None);
+        // a path that only looks like one: not 64 hex digits
+        assert_eq!(container_id_from_mountinfo("30 22 8:3 /home/u/containers/abc/hostname /x rw - ext4 /d rw\n"), None);
+    }
+
+    #[test]
+    fn own_network_is_the_first_with_an_address() {
+        assert_eq!(own_network_from_inspect("none \nrunners 172.18.0.6\n"), Some(own()));
+        assert_eq!(own_network_from_inspect("host \n"), None);
+        assert_eq!(own_network_from_inspect(""), None);
+    }
+
+    #[test]
+    fn containers_join_the_test_processs_network_unless_the_test_names_one() {
+        assert_eq!(network_args(&["--privileged"], Some(&own())), vec!["--network".to_string(), "runners".to_string()]);
+        assert!(network_args(&["--network", "offline-net"], Some(&own())).is_empty());
+        assert!(network_args(&["--network=offline-net"], Some(&own())).is_empty());
+        assert!(network_args(&["--net", "x"], Some(&own())).is_empty());
+        assert!(network_args(&["--privileged"], None).is_empty());
+    }
+
+    #[test]
+    fn a_container_reaches_the_test_process_at_its_own_address_on_its_network() {
+        assert_eq!(host_address("runners", "172.18.0.1", Some(&own())), "172.18.0.6");
+        // a network of the test's own, or the daemon's host: the gateway, as before
+        assert_eq!(host_address("offline-net", "172.20.0.1", Some(&own())), "172.20.0.1");
+        assert_eq!(host_address("bridge", "172.17.0.1", None), "172.17.0.1");
+    }
 }
