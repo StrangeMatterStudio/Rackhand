@@ -4,8 +4,10 @@
 # variable that says such a runner exists (T04). `cargo xtask ci-guard` checks all of this against ci/fixtures/.
 name: ci
 
+# One run per push (D218): a branch with a pull request gets its run from `pull_request`, so `push` is for `main` only.
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
   schedule:
@@ -14,9 +16,10 @@ on:
 permissions:
   contents: read
 
+# a newer push to a pull request makes the older run useless; runs on main always finish
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_HOME: /cache/cargo

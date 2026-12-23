@@ -125,6 +125,36 @@ pub fn check_hosted_jobs(jobs: &[Job]) -> Vec<String> {
         .collect()
 }
 
+/// The concurrency rule of `ci.yml` (D218): a newer push to a pull request cancels the older run; runs on `main` finish.
+pub const CANCEL_PULL_REQUESTS: &str = "github.event_name == 'pull_request'";
+
+/// Reports the ways `ci.yml` would run its jobs more than once per push (D218): `push` must be limited to `main`
+/// (a branch with a pull request gets its run from `pull_request`), and only pull request runs cancel older ones.
+pub fn check_triggers(text: &str) -> Vec<String> {
+    let Ok(docs) = YamlLoader::load_from_str(text) else { return vec!["ci.yml doesn't parse".into()] };
+    let Some(doc) = docs.first() else { return vec!["ci.yml is empty".into()] };
+    let on = &doc["on"];
+    let mut problems = Vec::new();
+    let branches: Vec<&str> =
+        on["push"]["branches"].as_vec().map(|b| b.iter().filter_map(Yaml::as_str).collect()).unwrap_or_default();
+    if branches != ["main"] {
+        problems.push("ci.yml: `on.push` must be limited to `branches: [main]` (D218)".to_string());
+    }
+    if on["pull_request"].is_badvalue() {
+        problems.push("ci.yml: `on.pull_request` is missing".to_string());
+    }
+    let cancel = match &doc["concurrency"]["cancel-in-progress"] {
+        Yaml::String(s) => {
+            s.trim().strip_prefix("${{").and_then(|s| s.strip_suffix("}}")).unwrap_or(s).trim().to_string()
+        }
+        other => format!("{other:?}"),
+    };
+    if normalize(&cancel) != CANCEL_PULL_REQUESTS {
+        problems.push(format!("ci.yml: `concurrency.cancel-in-progress` must be `${{{{ {CANCEL_PULL_REQUESTS} }}}}`"));
+    }
+    problems
+}
+
 fn normalize(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -327,6 +357,7 @@ pub fn run() -> Result<()> {
     let ci = parse_workflow(&std::fs::read_to_string(root.join(".github/workflows/ci.yml"))?)?;
     let hosted = parse_workflow(&std::fs::read_to_string(root.join(".github/workflows/ci-github-hosted.yml"))?)?;
     let mut problems = check_self_hosted_jobs(&ci);
+    problems.extend(check_triggers(&std::fs::read_to_string(root.join(".github/workflows/ci.yml"))?));
     problems.extend(check_hosted_jobs(&hosted));
     problems.extend(check_release_workflow(&std::fs::read_to_string(root.join(".github/workflows/release.yml"))?));
 
@@ -522,6 +553,28 @@ mod tests {
             assert!(!evaluate(&job.condition, &ctx, &Vars::from([("RACKHAND_GITHUB_HOSTED", "false")])).unwrap());
             assert!(evaluate(&job.condition, &ctx, &Vars::from([("RACKHAND_GITHUB_HOSTED", "true")])).unwrap());
         }
+    }
+
+    /// D218: one run per push, and only pull request runs cancel older ones.
+    #[test]
+    fn ci_runs_once_per_push() {
+        let root = crate::workspace_root();
+        let text = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+        assert_eq!(check_triggers(&text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn push_to_every_branch_or_cancelling_main_is_reported() {
+        let jobs = "jobs: {}\n";
+        let good = "on:\n  push:\n    branches: [main]\n  pull_request:\nconcurrency:\n  group: x\n  \
+                    cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n";
+        assert!(check_triggers(&format!("{good}{jobs}")).is_empty());
+        let every_branch = good.replace("    branches: [main]\n", "");
+        assert_eq!(check_triggers(&format!("{every_branch}{jobs}")).len(), 1);
+        let cancels_main = good.replace("${{ github.event_name == 'pull_request' }}", "true");
+        assert_eq!(check_triggers(&format!("{cancels_main}{jobs}")).len(), 1);
+        let no_pr = good.replace("  pull_request:\n", "");
+        assert_eq!(check_triggers(&format!("{no_pr}{jobs}")).len(), 1);
     }
 
     #[test]
