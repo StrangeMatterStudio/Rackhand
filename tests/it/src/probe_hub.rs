@@ -609,10 +609,19 @@ fn buffer_limit_drops_oldest_with_gap_event() {
     let before = hub.received().last().map_or(0, |r| r.1);
     hub.stop();
     std::thread::sleep(Duration::from_secs(180));
-    let buffer = machine.root("du -sb /var/lib/rackhand-probe/buffer | cut -f1");
-    let bytes: u64 = String::from_utf8_lossy(&buffer.stdout).trim().parse().unwrap_or(0);
+    let buffer = machine.root(
+        "du -sb /var/lib/rackhand-probe/buffer | cut -f1; ls -l --time-style=+%T /var/lib/rackhand-probe/buffer; \
+         cat /run/rackhand-probe/probe.state; echo; \
+         echo \"failed filler units: $(systemctl list-units --state=failed --no-legend 'rackhand-test-filler-unit-*' | wc -l)\"; \
+         journalctl -u rackhand-probe --no-pager | tail -5",
+    );
+    let out = String::from_utf8_lossy(&buffer.stdout);
+    let bytes: u64 = out.lines().next().unwrap_or_default().trim().parse().unwrap_or(0);
     // the cap drops whole segments (a quarter of it each), so a full buffer holds between three quarters and all of it
-    assert!((768 * 1024..=1024 * 1024).contains(&bytes), "the buffer filled to its cap: {bytes} bytes");
+    assert!(
+        (768 * 1024..=1024 * 1024).contains(&bytes),
+        "the buffer filled to its cap: {bytes} bytes; reports before the stop: {before}\n{out}"
+    );
     hub.start();
     let mut gaps = Vec::new();
     within(Duration::from_secs(180), "probe.data_gap", || {
