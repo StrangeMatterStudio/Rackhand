@@ -623,6 +623,53 @@ mod tests {
         }
     }
 
+    /// D219: cargo-nextest and cargo-deny come from pinned release archives, checked by SHA-256 before anything is
+    /// installed. A download that doesn't match the pin (here a stand-in archive) stops the job and installs nothing.
+    #[cfg(unix)]
+    #[test]
+    fn prebuilt_tool_whose_checksum_differs_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("rackhand-toolchain-sum-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (cargo_home, rustup_home) = (dir.join("cargo"), dir.join("rustup"));
+        std::fs::create_dir_all(cargo_home.join("bin")).unwrap();
+        std::fs::create_dir_all(&rustup_home).unwrap();
+        let rustup = cargo_home.join("bin/rustup");
+        std::fs::write(&rustup, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&rustup, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // an archive with the right layout and a binary that would print the pinned version, but other bytes
+        let stage = dir.join("stage");
+        std::fs::create_dir_all(&stage).unwrap();
+        let fake = stage.join("cargo-nextest");
+        std::fs::write(&fake, "#!/bin/sh\necho 'cargo-nextest 0.9.154'\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let archive = dir.join("cargo-nextest.tar.gz");
+        let tar = std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&stage)
+            .arg("cargo-nextest")
+            .status()
+            .unwrap();
+        assert!(tar.success());
+        let out = std::process::Command::new("bash")
+            .arg(crate::workspace_root().join("ci/setup-toolchain.sh"))
+            .arg("nextest")
+            .env("CARGO_HOME", &cargo_home)
+            .env("RUSTUP_HOME", &rustup_home)
+            .env("HOME", dir.join("home"))
+            .env("RACKHAND_NEXTEST_URL", format!("file://{}", archive.display()))
+            .env_remove("GITHUB_PATH")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "a mismatched archive was accepted: {stderr}");
+        assert!(stderr.contains("FAILED"), "no checksum failure reported: {stderr}");
+        assert!(!cargo_home.join("bin/cargo-nextest").exists(), "something was installed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Concurrent jobs of one repository share a runner's cache, and rustup breaks an install that another one runs
     /// into (D216).
     #[cfg(unix)]

@@ -13,10 +13,40 @@ if ! command -v rustup >/dev/null; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
 fi
 rustup show active-toolchain >/dev/null # installs the version in rust-toolchain.toml
+
+# A tool from its pinned release archive (D219): kept when the cache already has that version, otherwise downloaded,
+# checked against its SHA-256 before anything is unpacked, and installed into CARGO_HOME/bin.
+prebuilt() {
+  local bin=$1 version=$2 url=$3 sum=$4
+  if [ -x "$CARGO_HOME/bin/$bin" ] && cargo "${bin#cargo-}" --version 2>/dev/null | grep -qF "$bin $version"; then
+    return
+  fi
+  local dir
+  dir=$(mktemp -d)
+  curl --proto '=https,file' -sSfL "$url" -o "$dir/archive.tar.gz"
+  echo "$sum  $dir/archive.tar.gz" | sha256sum -c - >&2
+  mkdir "$dir/x" && tar -xzf "$dir/archive.tar.gz" -C "$dir/x"
+  local found
+  found=$(find "$dir/x" -type f -name "$bin" | head -1)
+  [ -n "$found" ] || { echo "$bin is not in $url" >&2; exit 1; }
+  install -m 0755 "$found" "$CARGO_HOME/bin/$bin"
+  rm -rf "$dir"
+}
+nextest_version=0.9.154
+deny_version=0.22.3
+
 for tool in "$@"; do
   case "$tool" in
-    nextest) command -v cargo-nextest >/dev/null || cargo install --locked cargo-nextest ;;
-    deny) command -v cargo-deny >/dev/null || cargo install --locked cargo-deny ;;
+    nextest)
+      prebuilt cargo-nextest "$nextest_version" \
+        "${RACKHAND_NEXTEST_URL:-https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$nextest_version/cargo-nextest-$nextest_version-x86_64-unknown-linux-gnu.tar.gz}" \
+        4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
+      ;;
+    deny)
+      prebuilt cargo-deny "$deny_version" \
+        "${RACKHAND_DENY_URL:-https://github.com/EmbarkStudios/cargo-deny/releases/download/$deny_version/cargo-deny-$deny_version-x86_64-unknown-linux-musl.tar.gz}" \
+        f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+      ;;
     vmtest) command -v vmtest >/dev/null || cargo install --locked vmtest ;;
     pwsh)
       if ! command -v pwsh >/dev/null; then
