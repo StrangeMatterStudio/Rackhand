@@ -1,0 +1,18 @@
+# Every build of a workspace binary the integration tests use (D220). `cargo xtask it-bins <dir>` builds each line
+# once, without symbols, into <dir>; with RACKHAND_IT_BINS=<dir> the tests take them from there and build nothing.
+# A test that asks for a build not listed here fails, so add the line with the test.
+#
+# Fields: package, target (a binary, or example:<name>), host or musl, features or -, VAR=version or -.
+rackhand rackhand host - -
+rackhand rackhand host lab-build -
+rackhand rackhand host lab-build RACKHAND_LAB_VERSION=0.1.1
+rackhand rackhand musl - -
+rackhand rackhand musl test-smtp-roots -
+rackhand rackhand musl lab-build RACKHAND_LAB_VERSION=0.1.0
+rackhand rackhand musl lab-build RACKHAND_LAB_VERSION=0.1.1
+rackhand-probe rackhand-probe host - -
+rackhand-probe rackhand-probe musl - -
+rackhand-probe rackhand-probe musl lab-build -
+rackhand-probe rackhand-probe musl lab-build RACKHAND_PROBE_VERSION=0.1.1
+rackhand-release rackhand-verify musl test-keys -
+rackhand-it example:smtp_sink host - -

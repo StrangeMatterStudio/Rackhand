@@ -4,25 +4,30 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
 
+pub use crate::bins::{Build, listed};
+
 /// Builds a workspace binary (once per test process) and returns its path.
 pub fn binary(package: &str, bin: &str) -> PathBuf {
-    build(package, bin, None)
+    built(&Build::new(package, bin, false, None, None))
 }
 
 /// The same without its symbols, as a release ships it, for a container.
 pub fn container_binary(package: &str, bin: &str) -> PathBuf {
-    stripped(&build(package, bin, None))
+    stripped(&binary(package, bin))
 }
 
 /// The same, as a static musl binary (for Alpine containers).
 pub fn musl_binary(package: &str, bin: &str) -> PathBuf {
-    stripped(&build(package, bin, Some("x86_64-unknown-linux-musl")))
+    stripped(&built(&Build::new(package, bin, true, None, None)))
 }
 
 /// `exe` without its symbols, kept next to it for the other test processes. With them the probe is 270 MB: two dozen
 /// containers each writing a copy left the disk minutes behind, and everything that syncs (a container's systemd
-/// booting, the hub's database) waited for it.
+/// booting, the hub's database) waited for it. A prebuilt binary (`RACKHAND_IT_BINS`) has none already.
 pub fn stripped(exe: &std::path::Path) -> PathBuf {
+    if prebuilt_dir().is_some() {
+        return exe.to_path_buf();
+    }
     static STRIPPING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = STRIPPING.lock().unwrap_or_else(|e| e.into_inner());
     let meta = std::fs::metadata(exe).unwrap_or_else(|e| panic!("{}: {e}", exe.display()));
@@ -38,89 +43,87 @@ pub fn stripped(exe: &std::path::Path) -> PathBuf {
     out
 }
 
-/// A host binary built with `features`, copied out of the target directory (a later build without the features writes
-/// the same path).
+/// A host binary built with `features`.
 pub fn binary_with(package: &str, bin: &str, features: &str) -> PathBuf {
-    static BUILT: OnceLock<std::sync::Mutex<std::collections::HashMap<String, PathBuf>>> = OnceLock::new();
-    let key = format!("{bin}+{features}");
-    let cache = BUILT.get_or_init(Default::default);
-    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(p) = cache.get(&key) {
-        return p.clone();
-    }
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let out = Command::new(cargo)
-        .args(["build", "-q", "-p", package, "--bin", bin, "--features", features, "--message-format=json"])
-        .stderr(Stdio::inherit())
-        .output()
-        .unwrap_or_else(|e| panic!("cargo build {bin}: {e}"));
-    assert!(out.status.success(), "building {bin} with {features} failed");
-    let built = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == bin)
-        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
-        .unwrap_or_else(|| panic!("no executable for {bin}"));
-    let copy = std::env::temp_dir().join(format!("{bin}-{}-{}", features.replace([',', '/'], "-"), std::process::id()));
-    std::fs::copy(&built, &copy).unwrap_or_else(|e| panic!("copying {bin}: {e}"));
-    cache.insert(key, copy.clone());
-    copy
+    built(&Build::new(package, bin, false, Some(features), None))
 }
 
-/// A static musl binary built with `features`, copied out of the target directory (a later build without the
-/// features writes the same path).
+/// A static musl binary built with `features`, without its symbols.
 pub fn musl_binary_with(package: &str, bin: &str, features: &str) -> PathBuf {
-    static BUILT: OnceLock<std::sync::Mutex<std::collections::HashMap<String, PathBuf>>> = OnceLock::new();
-    let key = format!("{bin}+{features}");
-    let cache = BUILT.get_or_init(Default::default);
-    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(p) = cache.get(&key) {
-        return p.clone();
-    }
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let out = Command::new(cargo)
-        .args(["build", "-q", "-p", package, "--bin", bin, "--features", features, "--message-format=json"])
-        .args(["--target", "x86_64-unknown-linux-musl"])
-        .stderr(Stdio::inherit())
-        .output()
-        .unwrap_or_else(|e| panic!("cargo build {bin}: {e}"));
-    assert!(out.status.success(), "building {bin} with {features} failed");
-    let built = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == bin)
-        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
-        .unwrap_or_else(|| panic!("no executable for {bin}"));
-    let copy = std::env::temp_dir().join(format!("{bin}-{}-{}", features.replace([',', '/'], "-"), std::process::id()));
-    std::fs::copy(stripped(&built), &copy).unwrap_or_else(|e| panic!("copying {bin}: {e}"));
-    cache.insert(key, copy.clone());
-    copy
+    stripped(&built(&Build::new(package, bin, true, Some(features), None)))
 }
 
-fn build(package: &str, bin: &str, target: Option<&str>) -> PathBuf {
+/// An example of `package` built for this host, without its symbols.
+pub fn example_binary(package: &str, example: &str) -> PathBuf {
+    stripped(&built(&Build::new(package, &format!("example:{example}"), false, None, None)))
+}
+
+/// The directory of prebuilt binaries the tests take theirs from (`RACKHAND_IT_BINS`), if any.
+fn prebuilt_dir() -> Option<PathBuf> {
+    std::env::var_os("RACKHAND_IT_BINS").filter(|d| !d.is_empty()).map(PathBuf::from)
+}
+
+/// Where `build` comes from: refused when `bins.txt` does not list it; with a prebuilt directory, its file there.
+/// `Ok(None)` means build it here.
+fn locate(build: &Build, listed: &[Build], dir: Option<&std::path::Path>) -> Result<Option<PathBuf>, String> {
+    if !listed.contains(build) {
+        return Err(format!("`{}` is not in tests/it/bins.txt: add it there", build.line()));
+    }
+    let Some(dir) = dir else { return Ok(None) };
+    let path = dir.join(build.file_name());
+    if path.is_file() {
+        Ok(Some(path))
+    } else {
+        Err(format!(
+            "{} is missing: RACKHAND_IT_BINS names a directory `cargo xtask it-bins` did not fill",
+            path.display()
+        ))
+    }
+}
+
+/// `build`, built once per test process (or taken from `RACKHAND_IT_BINS`), at a path no other build writes.
+fn built(build: &Build) -> PathBuf {
     static BUILT: OnceLock<std::sync::Mutex<std::collections::HashMap<String, PathBuf>>> = OnceLock::new();
-    let key = format!("{bin}@{}", target.unwrap_or("host"));
+    static LISTED: OnceLock<Vec<Build>> = OnceLock::new();
     let cache = BUILT.get_or_init(Default::default);
     let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(p) = cache.get(&key) {
+    if let Some(p) = cache.get(&build.line()) {
         return p.clone();
     }
+    let path = match locate(build, LISTED.get_or_init(listed), prebuilt_dir().as_deref()) {
+        Err(e) => panic!("{e}"),
+        Ok(Some(path)) => path,
+        Ok(None) => cargo_build(build),
+    };
+    cache.insert(build.line(), path.clone());
+    path
+}
+
+fn cargo_build(build: &Build) -> PathBuf {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let mut cmd = Command::new(cargo);
-    cmd.args(["build", "-q", "-p", package, "--bin", bin, "--message-format=json"]);
-    if let Some(t) = target {
-        cmd.args(["--target", t]);
-    }
-    let out = cmd.stderr(Stdio::inherit()).output().unwrap_or_else(|e| panic!("cargo build {bin}: {e}"));
-    assert!(out.status.success(), "building {bin} failed");
-    let path = String::from_utf8_lossy(&out.stdout)
+    let out = Command::new(cargo)
+        .arg("build")
+        .arg("-q")
+        .args(build.cargo_args())
+        .arg("--message-format=json")
+        .stderr(Stdio::inherit())
+        .output()
+        .unwrap_or_else(|e| panic!("cargo build {}: {e}", build.line()));
+    assert!(out.status.success(), "cargo build {} failed", build.line());
+    let name = build.target.strip_prefix("example:").unwrap_or(&build.target);
+    let exe = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == bin)
+        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == name)
         .find_map(|m| m["executable"].as_str().map(PathBuf::from))
-        .unwrap_or_else(|| panic!("no executable for {bin}"));
-    cache.insert(key, path.clone());
-    path
+        .unwrap_or_else(|| panic!("no executable for {}", build.line()));
+    if build.features.is_none() && build.env.is_none() {
+        return exe;
+    }
+    // a later build of the same target without these features or this version writes the same path
+    let copy = std::env::temp_dir().join(format!("{}-{}", build.file_name(), std::process::id()));
+    std::fs::copy(&exe, &copy).unwrap_or_else(|e| panic!("copying {}: {e}", build.line()));
+    copy
 }
 
 /// A running container from a `rackhand-it-<image>` image, removed on drop.
@@ -363,62 +366,12 @@ pub fn musl_binary_versioned(package: &str, bin: &str, features: &str, version: 
 
 /// The same, with the version in `var` (`RACKHAND_LAB_VERSION` for `rackhand`).
 pub fn musl_binary_versioned_by(package: &str, bin: &str, features: &str, var: &str, version: &str) -> PathBuf {
-    static BUILT: OnceLock<std::sync::Mutex<std::collections::HashMap<String, PathBuf>>> = OnceLock::new();
-    let key = format!("{bin}+{features}@{version}");
-    let cache = BUILT.get_or_init(Default::default);
-    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(p) = cache.get(&key) {
-        return p.clone();
-    }
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let out = Command::new(cargo)
-        .args(["build", "-q", "-p", package, "--bin", bin, "--features", features, "--message-format=json"])
-        .args(["--target", "x86_64-unknown-linux-musl"])
-        .args(["--config", &format!("env.{var}=\"{version}\"")])
-        .stderr(Stdio::inherit())
-        .output()
-        .unwrap_or_else(|e| panic!("cargo build {bin}: {e}"));
-    assert!(out.status.success(), "building {bin} {version} failed");
-    let built = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == bin)
-        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
-        .unwrap_or_else(|| panic!("no executable for {bin}"));
-    let copy = std::env::temp_dir().join(format!("{bin}-{version}-{}", std::process::id()));
-    std::fs::copy(stripped(&built), &copy).unwrap_or_else(|e| panic!("copying {bin}: {e}"));
-    // the next build of the same path, without the version, mustn't be taken for this one
-    cache.insert(key, copy.clone());
-    copy
+    stripped(&built(&Build::new(package, bin, true, Some(features), Some((var, version)))))
 }
 
 /// A host binary built with `features` and `var=version` in its build's environment (a lab build that plays a newer release).
 pub fn binary_versioned(package: &str, bin: &str, features: &str, var: &str, version: &str) -> PathBuf {
-    static BUILT: OnceLock<std::sync::Mutex<std::collections::HashMap<String, PathBuf>>> = OnceLock::new();
-    let key = format!("{bin}+{features}@{version}");
-    let cache = BUILT.get_or_init(Default::default);
-    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(p) = cache.get(&key) {
-        return p.clone();
-    }
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let out = Command::new(cargo)
-        .args(["build", "-q", "-p", package, "--bin", bin, "--features", features, "--message-format=json"])
-        .args(["--config", &format!("env.{var}=\"{version}\"")])
-        .stderr(Stdio::inherit())
-        .output()
-        .unwrap_or_else(|e| panic!("cargo build {bin}: {e}"));
-    assert!(out.status.success(), "building {bin} {version} failed");
-    let built = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == bin)
-        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
-        .unwrap_or_else(|| panic!("no executable for {bin}"));
-    let copy = std::env::temp_dir().join(format!("{bin}-{features}-{version}-{}", std::process::id()));
-    std::fs::copy(&built, &copy).unwrap_or_else(|e| panic!("copying {bin}: {e}"));
-    cache.insert(key, copy.clone());
-    copy
+    built(&Build::new(package, bin, false, Some(features), Some((var, version))))
 }
 
 #[cfg(test)]
@@ -488,5 +441,68 @@ mod placement_tests {
         // a network of the test's own, or the daemon's host: the gateway, as before
         assert_eq!(host_address("offline-net", "172.20.0.1", Some(&own())), "172.20.0.1");
         assert_eq!(host_address("bridge", "172.17.0.1", None), "172.17.0.1");
+    }
+
+    #[test]
+    fn every_line_of_bins_txt_is_a_build_with_its_own_file() {
+        let text = include_str!("../bins.txt");
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).collect();
+        let builds = listed();
+        assert_eq!(builds.len(), lines.len(), "a line of bins.txt that does not parse");
+        assert_eq!(builds.len(), 13);
+        for (b, l) in builds.iter().zip(&lines) {
+            assert_eq!(&b.line(), l);
+        }
+        let files: std::collections::HashSet<String> = builds.iter().map(Build::file_name).collect();
+        assert_eq!(files.len(), builds.len(), "two builds kept under one file name");
+        assert!(files.iter().all(|f| !f.contains(['/', ' ', '"'])), "{files:?}");
+    }
+
+    #[test]
+    fn a_build_says_what_cargo_makes() {
+        let lab = Build::parse("rackhand rackhand musl lab-build RACKHAND_LAB_VERSION=0.1.1").unwrap();
+        assert_eq!(
+            lab,
+            Build::new("rackhand", "rackhand", true, Some("lab-build"), Some(("RACKHAND_LAB_VERSION", "0.1.1")))
+        );
+        assert_eq!(
+            lab.cargo_args(),
+            [
+                "-p",
+                "rackhand",
+                "--bin",
+                "rackhand",
+                "--target",
+                "x86_64-unknown-linux-musl",
+                "--features",
+                "lab-build",
+                "--config",
+                "env.RACKHAND_LAB_VERSION=\"0.1.1\""
+            ]
+        );
+        let sink = Build::parse("rackhand-it example:smtp_sink host - -").unwrap();
+        assert_eq!(sink.cargo_args(), ["-p", "rackhand-it", "--example", "smtp_sink"]);
+        assert_eq!(Build::parse("rackhand rackhand arm - -"), None);
+        assert_eq!(Build::parse("# rackhand rackhand host - -"), None);
+    }
+
+    #[test]
+    fn a_build_not_listed_is_refused_and_a_prebuilt_one_must_be_there() {
+        let listed = listed();
+        let plain = Build::new("rackhand", "rackhand", false, None, None);
+        let unlisted =
+            Build::new("rackhand", "rackhand", false, Some("lab-build"), Some(("RACKHAND_LAB_VERSION", "9.9.9")));
+        let err = locate(&unlisted, &listed, None).unwrap_err();
+        assert!(err.contains("bins.txt"), "{err}");
+        assert_eq!(locate(&plain, &listed, None), Ok(None));
+
+        let dir = std::env::temp_dir().join(format!("rackhand-it-bins-test-{}", run_tag()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(plain.file_name()), b"exe").unwrap();
+        assert_eq!(locate(&plain, &listed, Some(&dir)), Ok(Some(dir.join(plain.file_name()))));
+        let musl = Build::new("rackhand", "rackhand", true, None, None);
+        let err = locate(&musl, &listed, Some(&dir)).unwrap_err();
+        assert!(err.contains("it-bins") && err.contains(&musl.file_name()), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

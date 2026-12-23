@@ -19,7 +19,7 @@
 //! runbooks without parameters.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,7 @@ use rackhand_store::Db;
 
 use crate::callouts::{copy_dir, set_data_usage};
 use crate::probe_hub::{Hub, within};
-use crate::support::{Container, musl_binary, musl_binary_with, stripped};
+use crate::support::{Container, musl_binary, musl_binary_with};
 
 /// The machine at the hub (a ULID: the probe server names it by one).
 const MACHINE: &str = "01JD0000000000000000000097";
@@ -154,20 +154,7 @@ fn unused_address(subnet: &str) -> String {
 
 /// The SMTP sink example, built for this host (Debian 12's glibc is newer than the build host's) without its symbols.
 fn sink_binary() -> PathBuf {
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let out = Command::new(cargo)
-        .args(["build", "-q", "-p", "rackhand-it", "--example", "smtp_sink", "--message-format=json"])
-        .stderr(Stdio::inherit())
-        .output()
-        .unwrap_or_else(|e| panic!("cargo build smtp_sink: {e}"));
-    assert!(out.status.success(), "building the smtp_sink example failed");
-    let built = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|m| m["reason"] == "compiler-artifact" && m["target"]["name"] == "smtp_sink")
-        .find_map(|m| m["executable"].as_str().map(PathBuf::from))
-        .unwrap_or_else(|| panic!("no executable for smtp_sink"));
-    stripped(&built)
+    crate::support::example_binary("rackhand-it", "smtp_sink")
 }
 
 /// The counters of the hub container's watch table, by comment: packets.
