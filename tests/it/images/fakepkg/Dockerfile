@@ -31,5 +31,8 @@ RUN set -e; for v in 1.0 2.0; do \
       echo "Size: $(stat -c %s rackhand-demo_2.0.deb)"; \
       echo "SHA256: $(sha256sum rackhand-demo_2.0.deb | cut -d' ' -f1)"; echo; } > Packages; \
     echo 'deb [trusted=yes] file:/srv/repo ./' > /etc/apt/sources.list
+# A privileged container sees the host's consoles: no getty may start on them. Two test machines on one tty1 hang
+# each other's getty up until systemd marks it failed, which the probe rightly reports.
+RUN systemctl mask getty.target console-getty.service getty@.service serial-getty@.service
 STOPSIGNAL SIGRTMIN+3
 CMD ["/lib/systemd/systemd"]

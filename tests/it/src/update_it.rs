@@ -82,9 +82,11 @@ fn sha256(c: &Container, path: &str) -> String {
     sh(c, &format!("sha256sum {path} | cut -d' ' -f1"))
 }
 
-fn hub_rows(hub: &Hub, sql: &str) -> i64 {
+/// The first column of every row `sql` selects, as text.
+fn hub_texts(hub: &Hub, sql: &str) -> Vec<String> {
     let db = rusqlite::Connection::open(hub.data.join("hub.db")).unwrap();
-    db.query_row(sql, [], |r| r.get(0)).unwrap()
+    let mut stmt = db.prepare(sql).unwrap();
+    stmt.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect()
 }
 
 mod probe {
@@ -117,14 +119,17 @@ mod probe {
         reporting(&lab.hub);
         // the files changing to what the hub offered are not events, and nothing it did opened an incident
         std::thread::sleep(Duration::from_secs(45));
-        assert_eq!(
-            hub_rows(
-                &lab.hub,
-                "SELECT count(*) FROM events WHERE kind = 'file.changed' AND json_extract(data, '$.path') LIKE '/usr/local/lib/rackhand/%'"
-            ),
-            0
+        let changed = hub_texts(
+            &lab.hub,
+            "SELECT data FROM events WHERE kind = 'file.changed' AND json_extract(data, '$.path') LIKE '/usr/local/lib/rackhand/%'",
         );
-        assert_eq!(hub_rows(&lab.hub, "SELECT count(*) FROM incidents"), 0);
+        assert_eq!(changed, Vec::<String>::new(), "the update's own files were reported as changed");
+        let incidents = hub_texts(
+            &lab.hub,
+            "SELECT kind || ' ' || severity || ' ' || state || ' ' || dedupe_key || ': ' || title FROM incidents",
+        );
+        let updates = hub_texts(&lab.hub, "SELECT kind || ' ' || data FROM events WHERE kind LIKE 'update_%'");
+        assert_eq!(incidents, Vec::<String>::new(), "the update opened an incident; its update events: {updates:?}");
     }
 
     /// E39, AC37: a release that is signed and doesn't work (it never connects) is replaced by the version that ran, by the

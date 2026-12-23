@@ -11,5 +11,8 @@ RUN apt-get update \
  && chmod 0440 /etc/sudoers.d/rackhand && visudo -c \
  && printf '#!/bin/sh\nfor i in $(seq 1 "$1"); do echo "line $i"; sleep 1; done\necho done\n' > /usr/local/bin/slow-echo \
  && chmod 0755 /usr/local/bin/slow-echo
+# A privileged container sees the host's consoles: no getty may start on them. Two test machines on one tty1 hang
+# each other's getty up until systemd marks it failed, which the probe rightly reports.
+RUN systemctl mask getty.target console-getty.service getty@.service serial-getty@.service
 STOPSIGNAL SIGRTMIN+3
 CMD ["/lib/systemd/systemd"]

@@ -99,7 +99,31 @@ fn built(build: &Build) -> PathBuf {
     path
 }
 
+/// Runs `f` holding a lock on `lock` that other test processes take too. A build of a target with features, or with
+/// a version, writes the same path as the plain build: between one test's `cargo build` and its copy, another test's
+/// build could put the other binary there, and the first would run what it did not ask for.
+fn with_build_lock<T>(lock: &std::path::Path, f: impl FnOnce() -> T) -> T {
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock)
+        .unwrap_or_else(|e| panic!("{}: {e}", lock.display()));
+    file.lock().unwrap_or_else(|e| panic!("locking {}: {e}", lock.display()));
+    let out = f();
+    let _ = file.unlock();
+    out
+}
+
 fn cargo_build(build: &Build) -> PathBuf {
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+    std::fs::create_dir_all(&target).unwrap_or_else(|e| panic!("{}: {e}", target.display()));
+    with_build_lock(&target.join("rackhand-it-build.lock"), || cargo_build_now(build))
+}
+
+fn cargo_build_now(build: &Build) -> PathBuf {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let out = Command::new(cargo)
         .arg("build")
@@ -504,5 +528,28 @@ mod placement_tests {
         let err = locate(&musl, &listed, Some(&dir)).unwrap_err();
         assert!(err.contains("it-bins") && err.contains(&musl.file_name()), "{err}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn builds_in_two_test_processes_take_turns() {
+        let lock = std::env::temp_dir().join(format!("rackhand-it-lock-test-{}", run_tag()));
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let run = |name: &'static str| {
+            let (lock, events) = (lock.clone(), events.clone());
+            std::thread::spawn(move || {
+                with_build_lock(&lock, || {
+                    events.lock().unwrap().push(format!("{name} in"));
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    events.lock().unwrap().push(format!("{name} out"));
+                })
+            })
+        };
+        let a = run("a");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let b = run("b");
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_eq!(*events.lock().unwrap(), ["a in", "a out", "b in", "b out"]);
+        let _ = std::fs::remove_file(&lock);
     }
 }
