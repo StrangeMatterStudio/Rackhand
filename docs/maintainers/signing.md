@@ -31,7 +31,8 @@ Never put a private key, a passphrase or a signing script in the repository, in 
 1. **Tag** the commit: `git tag -s v<X.Y.Z>` and push the tag. The `release` workflow builds every artifact on the maintainers'
    runners and uploads them as the workflow artifact `release-unsigned`: the binaries for each target, `install.sh`,
    `install.ps1`, `rackhand-windows-scripts.zip`, the unit files and an unsigned `manifest.json`. It also builds the hub and the
-   probe twice, in two directories, and fails if the hashes differ.
+   probe twice, in two directories, and fails if the hashes differ. The tag also starts a `ci` run that includes the
+   long integration tests (`it-long`); wait for it to pass. A red `ci` run on the tag is a reason to stop: do not sign.
 2. **Rebuild the tag yourself**, on your machine, with the same command:
 
    ```sh

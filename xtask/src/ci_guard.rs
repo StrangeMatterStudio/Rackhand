@@ -19,9 +19,10 @@ github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (
 pub const HOSTED: &str = "vars.RACKHAND_GITHUB_HOSTED == 'true'";
 /// The nightly-only clause of the performance job.
 pub const NIGHTLY: &str = "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')";
-/// The clause of the long integration tests' job (`it-long`): only a manual run that asks for them, at the end of a
-/// set of feature changes.
-pub const LONG_RUN: &str = "github.event_name == 'workflow_dispatch' && github.event.inputs.long == 'true'";
+/// The clause of the long integration tests' job (`it-long`): a release tag, or a manual run that asks for them at
+/// the end of a set of feature changes (D224).
+pub const LONG_RUN: &str = "((github.event_name == 'push' && github.ref_type == 'tag') || \
+    (github.event_name == 'workflow_dispatch' && github.event.inputs.long == 'true'))";
 /// Runner label set to the repository variable that says such a runner exists (T04).
 const LABEL_VARS: &[(&str, &str)] = &[
     ("sm-linux", "RACKHAND_CI_LINUX"),
@@ -701,18 +702,21 @@ mod tests {
         assert_eq!(check_triggers(&format!("{no_pr}{jobs}")).len(), 1);
     }
 
-    /// The long tests run at the end of a set of feature changes: only in a manual run that asks for them.
+    /// The long tests run before every release (a `v*` tag) and at the end of a set of feature changes (a manual run
+    /// that asks for them), and on nothing else.
     #[test]
-    fn long_tests_run_only_when_a_manual_run_asks() {
+    fn long_tests_run_at_a_release_or_when_asked() {
         let jobs = ci_jobs();
         let long = jobs.iter().find(|j| j.name == "it-long").expect("ci.yml has an it-long job");
         for fixture in ["push-upstream", "pr-same-repo", "schedule", "workflow-dispatch"] {
             let ctx = Context::from_fixture(&load_fixture(fixture).unwrap());
             assert!(!evaluate(&long.condition, &ctx, &all_vars()).unwrap(), "{fixture} runs the long tests");
         }
-        let asked = Context::from_fixture(&load_fixture("workflow-dispatch-long").unwrap());
-        for job in jobs.iter().filter(|j| j.name != "perf") {
-            assert!(evaluate(&job.condition, &asked, &all_vars()).unwrap(), "a long run skips {}", job.name);
+        for fixture in ["workflow-dispatch-long", "push-release-tag"] {
+            let ctx = Context::from_fixture(&load_fixture(fixture).unwrap());
+            for job in jobs.iter().filter(|j| j.name != "perf") {
+                assert!(evaluate(&job.condition, &ctx, &all_vars()).unwrap(), "{fixture} skips {}", job.name);
+            }
         }
         let plain = "on: push\njobs:\n  it-long:\n    runs-on: [self-hosted, sm-linux-docker]\n    if: ${{ (GUARD) && vars.RACKHAND_CI_DOCKER == 'true' }}\n    steps:\n      - run: echo\n"
             .replace("GUARD", GUARD);

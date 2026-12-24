@@ -83,7 +83,7 @@ archive a third of the size.
 lint (sm-linux) ──────────────────────────────────────────────────┐
 it-build (large) ─┬─ it 1..M (sm-linux-docker) ────────────────────┤
                   ├─ it-timed 1..K (sm-linux-docker) ──────────────┤
-                  └─ it-long 1..4 (sm-linux-docker), manual runs with `long` only ┤
+                  └─ it-long 1..4 (sm-linux-docker), release tags and manual runs with `long` ┤
 clippy (large): clippy, arch-check, ci-guard ──────────────────────┤
 unit (large): build and run the fast tier's tests ─────────────────┤
 builds (large): Windows tier, release build tests ─────────────────┤
@@ -101,7 +101,8 @@ runners-* (each profile) ──────────────────�
   (`test-group = 'timed'`) are left out here.
 - **`it-timed k/K`** on `sm-linux-docker`: the short `timed` tests, a few per job, still one at a time within the job.
 - **`it-long k/4`** on `sm-linux-docker`: the four long real-clock tests (`LONG` in `xtask/src/tiers.rs`), one per
-  job, only in a manual run started with `long` at the end of a set of feature changes (D224). `ci it` and
+  job, only before a release (a `v*` tag) and in a manual run started with `long` at the end of a set of feature
+  changes (D224). `ci it` and
   `ci it --timed` leave them out.
 - **`clippy`** on `sm-linux-docker-large`: clippy with `-D warnings`, `cargo xtask arch-check` and
   `cargo xtask ci-guard`.
@@ -145,7 +146,7 @@ The numbers of shards (M, K) are set from the integration tier's measured test t
 | D220 | Build the integration tier once per run (`it-build`) and pass its nextest archive and prebuilt binaries to the integration shards as one artifact; the fast tier compiles in its own job. CI builds with line-tables-only debug info | Problems 3, 4 and 6; section 3.1's sizes |
 | D221 | Tag integration images by content (`rackhand-it-<name>:<first 12 hex digits of a SHA-256 over tests/it/images>`, plus `latest` for local use); tests take the tag from `RACKHAND_IT_TAG`, default `latest`. Docker objects the tests name carry a random tag per test process, not a process id | Problem 5 |
 | D222 | Real-clock tests run in jobs of their own and are listed as exceptions with their measured time, not shortened | Problem 7; never weaken a test to save time |
-| D224 | The long tests (minutes each alone by design: the disk rule's callouts, the 10-minute outage, the silent-machine warning after its 3-minute grace, the offline mail alerts) run only in a manual run with `long` (`gh workflow run ci.yml --ref <branch> -f long=true`), one per job; every pull request, push and nightly run has the short tests | The owner, 2026-12-24: long tests run once at the end of a full set of feature changes, when no more tasks are open for it, not on each change; short tests run on every change in about 5 minutes. No job holding one of them could be near 5 minutes (deviation 6) |
+| D224 | The long tests (minutes each alone by design: the disk rule's callouts, the 10-minute outage, the silent-machine warning after its 3-minute grace, the offline mail alerts) run only on a release tag (`v*`, whose `ci` run the maintainer waits for before signing) and in a manual run with `long` (`gh workflow run ci.yml --ref <branch> -f long=true`), one per job; every pull request, push to `main` and nightly run has the short tests | The owner, 2026-12-24: long tests run before every release, and once at the end of a group of feature changes when no more of its tasks are open, not on each change; short tests run on every change in about 5 minutes. No job holding one of them could be near 5 minutes (deviation 6) |
 | D223 | When the integration tests run inside a container on the Docker daemon they use (a CI runner), their containers join the test process's own network and reach it at its own address there; on the daemon's host nothing changes (default bridge, its gateway) | Plan S1: in CI the runner container is on the `runners` network, isolated from the default bridge, and the bridge's gateway is the VM, so tests that connected to a container hung for 600 s and containers could not fetch from the test. A test that names its own network (`offline`) keeps it. Trade-off: in CI the test containers share the `runners` network with other jobs' runners, as those runners already share it with each other |
 
 ## 7. Measured result

@@ -4,13 +4,15 @@
 # variable that says such a runner exists (T04). `cargo xtask ci-guard` checks all of this against ci/fixtures/.
 name: ci
 
-# One run per push (D218): a branch with a pull request gets its run from `pull_request`, so `push` is for `main` only.
+# One run per push (D218): a branch with a pull request gets its run from `pull_request`, so `push` is for `main` only,
+# and for release tags, whose run has the long integration tests too (D224).
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
-  # the long integration tests run at the end of a set of feature changes, when no more tasks are open for it, not on
-  # each change: `gh workflow run ci.yml --ref <branch> -f long=true`
+  # the long integration tests also run at the end of a set of feature changes, when no more tasks are open for it, not
+  # on each change: `gh workflow run ci.yml --ref <branch> -f long=true`
   workflow_dispatch:
     inputs:
       long:
@@ -141,10 +143,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ci/cancel-run.sh
-  # the long real-clock tests, one per job, in a manual run that asks for them (`long`): minutes each by design
+  # the long real-clock tests, one per job, before a release (a `v*` tag) and in a manual run that asks for them
+  # (`long`): minutes each by design
   it-long:
     runs-on: [self-hosted, sm-linux-docker]
-    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' && github.event_name == 'workflow_dispatch' && github.event.inputs.long == 'true' }}
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.event.inputs.long == 'true')) }}
     needs: it-build
     strategy:
       fail-fast: true
