@@ -114,19 +114,17 @@ impl Ingest {
                     .insert(at, (sample.value, late));
             }
         }
+        // The ranges kept are those in memory and every report moved here: a report is committed to staging before
+        // the ranges in memory name it and before it is acked, and its staged row goes in this transaction.
         let ranges = {
-            let s = self.state();
-            s.machines
-                .get(machine)
-                .map(|m| {
-                    m.received
-                        .iter()
-                        .map(|(epoch, r)| {
-                            (*epoch as i64, serde_json::to_string(&r.list()).unwrap_or_else(|_| "[]".into()))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+            let mut received = self.state().machines.get(machine).map(|m| m.received.clone()).unwrap_or_default();
+            for s in reports {
+                received.entry(s.epoch as u64).or_default().add(s.seq as u64, s.seq as u64);
+            }
+            received
+                .iter()
+                .map(|(epoch, r)| (*epoch as i64, serde_json::to_string(&r.list()).unwrap_or_else(|_| "[]".into())))
+                .collect()
         };
         Ok(Compaction {
             ranges,

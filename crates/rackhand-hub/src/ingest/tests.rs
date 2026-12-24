@@ -146,6 +146,38 @@ async fn compaction_moves_staged_points_into_open_chunks() {
     assert_eq!(points, want, "at their tick, in order");
 }
 
+/// A report committed to staging but not yet in the received ranges in memory (the moment between the two in
+/// `receive`) is acked right after. A compaction in that moment deletes its staged row, so the ranges it keeps must
+/// name it, or a hub stopped before the machine's next compaction forgets a report its probe has deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_keeps_the_reports_it_moves_in_the_received_ranges() {
+    let env = Env::new("compact-ranges");
+    let ingest = env.ingest();
+    hello(&ingest, M1, 7).await;
+    for i in 0..3u64 {
+        let t = T0 + i as i64 * 15_000;
+        live(&ingest, M1, report(7, i + 1, t, 1.0), t).await;
+    }
+    // report 4: its row committed, the ranges in memory not yet told
+    let frame =
+        rackhand_proto::zstd::compress(&prost::Message::encode_to_vec(&report(7, 4, T0 + 45_000, 1.0))).unwrap();
+    rusqlite::Connection::open(&env.path)
+        .unwrap()
+        .execute(
+            "INSERT INTO report_staging (machine_id, epoch, seq, received_at_ms, offset_ms, frame) VALUES (?1, 7, 4, ?2, 0, ?3)",
+            rusqlite::params![M1, T0 + 45_000, frame],
+        )
+        .unwrap();
+    ingest.compact().await.unwrap();
+    assert_eq!(env.count("SELECT count(*) FROM report_staging"), 0);
+    // the hub stops before the machine has anything more to compact
+    drop(ingest);
+    let env = env.reopen();
+    let ingest = env.ingest();
+    ingest.start(T0 + 90_000).await.unwrap();
+    assert_eq!(ingest.received(M1, 7), vec![(1, 4)], "a restarted hub still has report 4");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn startup_compacts_leftover_staging() {
     let env = Env::new("leftover");
