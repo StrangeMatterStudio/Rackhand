@@ -112,6 +112,9 @@ pub fn main(rest: &[&str]) -> ExitCode {
             };
             crate::logging::init();
             let dirs = dirs(&o);
+            if let Err(e) = rackhand_operator::bridge::check_sockets_dir(&dirs.sockets()) {
+                return failed(e);
+            }
             let runner = match runner(&o, &dirs) {
                 Ok(r) => r,
                 Err(e) => return failed(e),

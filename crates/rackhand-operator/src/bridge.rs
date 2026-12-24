@@ -45,6 +45,23 @@ pub fn socket_path(sockets: &Path, job: &str) -> PathBuf {
     sockets.join(format!("{job}.sock"))
 }
 
+/// The longest path a Unix socket can be bound at: `sun_path` is 108 bytes, with a terminating NUL.
+pub const MAX_SOCKET_PATH: usize = 107;
+
+/// That a job's socket under `sockets` fits in a Unix socket address, checked before any job is taken: a job id is a
+/// 26-character ULID. Otherwise every job would fail when its broker binds.
+pub fn check_sockets_dir(sockets: &Path) -> Result<(), String> {
+    let longest = socket_path(sockets, &"0".repeat(26)).as_os_str().len();
+    if longest > MAX_SOCKET_PATH {
+        return Err(format!(
+            "{} is too deep for a job's socket ({longest} bytes; a Unix socket path is at most {MAX_SOCKET_PATH}): \
+             choose a shorter --dir",
+            sockets.display()
+        ));
+    }
+    Ok(())
+}
+
 fn error_reply(request: &Value, why: &str) -> Value {
     let id = request.get("id").cloned().unwrap_or(Value::Null);
     if request["method"] == "tools/call" {
@@ -181,6 +198,19 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
+
+    #[test]
+    fn a_sockets_dir_too_deep_for_a_job_socket_is_refused() {
+        let job = "01J1NC1DENTAAAAAAAAAAAAAAA";
+        // the longest directory whose job sockets still fit, and one byte more
+        let fits = PathBuf::from(format!("/{}", "d".repeat(MAX_SOCKET_PATH - job.len() - ".sock".len() - 2)));
+        assert_eq!(socket_path(&fits, job).as_os_str().len(), MAX_SOCKET_PATH);
+        assert_eq!(check_sockets_dir(&fits), Ok(()));
+        let deeper = PathBuf::from(format!("{}d", fits.display()));
+        let err = check_sockets_dir(&deeper).unwrap_err();
+        assert!(err.contains(&deeper.display().to_string()) && err.contains("107"), "{err}");
+        assert_eq!(check_sockets_dir(Path::new("/var/lib/rackhand-operator/run")), Ok(()));
+    }
 
     const TOKEN: &str = "rhjob_0123456789abcdef-SECRET";
 

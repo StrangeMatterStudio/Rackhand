@@ -27,8 +27,9 @@ fn t(s: &str) -> Value {
     Value::Text(s.into())
 }
 
+/// Short: a job's socket goes under it, and a Unix socket path is at most 107 bytes.
 fn temp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rackhand-it-operator-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("rh-op-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -36,6 +37,43 @@ fn temp(name: &str) -> PathBuf {
 
 mod operator {
     use super::*;
+
+    /// An operator directory too deep for a job's socket is refused when the operator starts, not by failing each job.
+    #[test]
+    fn run_refuses_a_dir_too_deep_for_job_sockets() {
+        let deep = temp("deep").join("d".repeat(80));
+        std::fs::create_dir_all(&deep).unwrap();
+        // a host that joined a hub, so the operator would otherwise start and take jobs
+        let joined = rackhand_operator::state::Hub {
+            id: "00".repeat(32),
+            site: "home".into(),
+            addrs: vec!["127.0.0.1:9".into()],
+            relays: vec![],
+        };
+        rackhand_operator::state::save(&rackhand_operator::state::Dirs(deep.clone()), joined).unwrap();
+        let mut child = Command::new(binary_with("rackhand", "rackhand", "lab-build"))
+            .args(["operator", "run", "--dir"])
+            .arg(&deep)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                let _ = child.kill();
+                panic!("`operator run` with a directory too deep for its sockets is still running after 20 s");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let mut err = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err).unwrap();
+        assert!(!status.success(), "{err}");
+        assert!(err.contains("too deep for a job's socket"), "{err}");
+    }
 
     /// The real hub: an operator invite, and `rackhand operator join` with it.
     #[test]
@@ -241,6 +279,8 @@ mod operator {
     fn host(name: &str) -> Host {
         let dir = temp(name);
         let dirs = rackhand_operator::state::Dirs(dir.join("state"));
+        // a longer temporary directory would fail every job of the operator, not this test's assertion
+        rackhand_operator::bridge::check_sockets_dir(&dirs.sockets()).expect("TMPDIR is short enough for the test");
         let id = rackhand_net::key::load_or_create(&dirs.node_key()).unwrap().public().to_string();
         Host { dirs, id, dir }
     }
