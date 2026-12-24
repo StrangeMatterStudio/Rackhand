@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head"><div><h1>{{ run.name }}</h1><p class="lede">{{ crate::web::ui::word(run.kind) }} job{% if !run.target.is_empty() %} on {{ run.target }}{% endif %}, requested by {{ run.requested_by }}.</p></div>{{ crate::web::ui::badge(run.state)|safe }}</div>
+{% if !run.outcome.is_empty() %}<p>Outcome: {{ run.outcome }}</p>{% endif %}
+{% for s in steps %}
+<section class="card step">
+<h2>{{ s.id }} {{ crate::web::ui::badge(s.state)|safe }}{% if let Some(code) = s.exit_code %} <span class="badge{% if *code != 0 %} err{% endif %}">exit code {{ code }}</span>{% endif %}</h2>
+{% if !s.command.is_empty() %}<p class="hint">Command</p><pre>{{ crate::web::ui::words(s.command)|safe }}</pre>{% endif %}
+{% if !s.stdout.is_empty() %}<p class="hint">Output</p><pre class="output" id="out-{{ loop.index }}">{{ s.stdout }}</pre><p><button type="button" data-copy="out-{{ loop.index }}" hidden>Copy the output</button></p>{% endif %}
+{% if !s.stderr.is_empty() %}<p class="hint">Errors</p><pre class="output error">{{ s.stderr }}</pre>{% endif %}
+</section>
+{% endfor %}
+{% endblock %}

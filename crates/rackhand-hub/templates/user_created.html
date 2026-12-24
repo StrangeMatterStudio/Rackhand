@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head"><div><h1>{{ shell.title }}</h1><p class="lede">{{ name }} can sign in as {{ role }}, with the next code from their authenticator app.</p></div></div>
+<section class="card read"><h2>{{ name }}'s authenticator key</h2>
+<p><strong>This is shown once.</strong> Have {{ name }} scan it now; it can't be shown again after you leave this page.</p>
+{% include "key.html" %}
+</section>
+<p><a class="btn" href="/users">Back to users</a></p>
+{% endblock %}

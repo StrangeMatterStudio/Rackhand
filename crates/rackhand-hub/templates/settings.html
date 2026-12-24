@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="page-head"><div><h1>{{ shell.title }}</h1><p class="lede">How this hub behaves. Each card saves on its own; every change is a revision of its configuration.</p></div></div>
+{% if let Some(n) = notice %}{% include "notice.html" %}{% endif %}
+<div class="cols pair trio">
+<section class="card"><h2>Outside sources</h2>
+<p class="hint">Lists of known-bad addresses, and the country and network an address belongs to. The hub downloads them to flag a machine talking to a known-bad address; nothing about your machines is sent.</p>
+<form method="post" action="/settings/sources" data-check data-edit novalidate>
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="field check"><label><input type="checkbox" name="source_feodo"{% if sources.feodo %} checked{% endif %}> abuse.ch Feodo Tracker</label></div>
+<div class="field check"><label><input type="checkbox" name="source_spamhaus"{% if sources.spamhaus %} checked{% endif %}> Spamhaus DROP</label></div>
+<div class="field check"><label><input type="checkbox" name="source_dbip"{% if sources.dbip %} checked{% endif %}> DB-IP Lite</label></div>
+<div class="field check"><label><input type="checkbox" name="source_airgapped"{% if sources.airgapped %} checked{% endif %}> Air-gapped: the hub makes no outside request at all</label></div>
+<div class="actions"><button type="submit" class="primary">Save</button><button type="button" data-undo hidden>Undo changes</button></div>
+</form></section>
+<section class="card"><h2>Dead-man URL</h2>
+<p class="hint">A hub with no peers calls this address every 5 minutes, so that a service outside your site (such as a healthchecks.io check) notices when the hub goes quiet. Leave it empty to turn it off.</p>
+<form method="post" action="/settings/deadman" novalidate data-check data-edit>
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<div class="field"><label for="deadman-url">Address</label><input id="deadman-url" name="url" type="url" value="{{ deadman }}" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="https://hc-ping.com/..."></div>
+<div class="actions"><button type="submit" class="primary">Save</button><button type="button" data-undo hidden>Undo changes</button></div>
+</form></section>
+{% if let Some(u) = updates %}<section class="card"><h2>Updates</h2>
+<p class="hint">This hub runs {{ u.running }}. An update is checked against the release keys this hub pins before it is installed, and the hub goes back to this version if the new one doesn't come up within 2 minutes.</p>
+{% if let Some(v) = u.available %}<form method="post" action="/settings/update">
+<input type="hidden" name="csrf" value="{{ csrf }}">
+<p>Release {{ v }} is ready.</p>
+<div class="actions"><button type="submit" class="primary">Update to {{ v }}</button></div>
+</form>{% else %}<p>No newer release is in the hub's release directory.</p>{% endif %}
+{% for line in u.last %}<p>{{ line }}</p>{% endfor %}
+</section>{% endif %}
+<section class="card"><h2>Notifiers</h2><p class="hint">Where alerts for incidents are sent: {{ notifiers }} saved.</p><p><a class="btn" href="/settings/notifiers">Open notifiers</a></p></section>
+<section class="card"><h2>Git mirror</h2>
+<p class="hint">Every change to runbooks, playbooks and configuration is pushed to this repository: a copy and a history outside the hub.</p>
+<form method="post" action="/settings/git-mirror" novalidate data-check data-edit>
+{{ mirror.hidden(csrf)|safe }}
+{{ mirror.problems()|safe }}
+{{ mirror.field("url")|safe }}
+{% if let Some(key) = deploy_key %}
+<p>Add this deploy key, with write access, to the repository:</p>
+<pre id="deploy-key">{{ key }}</pre>
+<p><button type="button" data-copy="deploy-key" hidden>Copy the key</button></p>
+{% endif %}
+<div class="actions"><button type="submit" class="primary">Save</button><button type="button" data-undo hidden>Undo changes</button></div>
+</form></section>
+<section class="card"><h2>Sign-in with an identity provider (OIDC)</h2>
+<p class="hint">Lets people sign in with an account they already have at your identity provider. They still add an authenticator here.</p>
+<form method="post" action="/settings/oidc" novalidate data-check data-edit>
+{{ oidc.hidden(csrf)|safe }}
+{{ oidc.problems()|safe }}
+{{ oidc.all_fields()|safe }}
+<div class="actions"><button type="submit" class="primary">Save</button><button type="button" data-undo hidden>Undo changes</button></div>
+</form></section>
+</div>
+{% endblock %}
