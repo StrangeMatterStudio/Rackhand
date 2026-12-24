@@ -597,6 +597,31 @@ hub: {}",
     assert!(opened.is_empty(), "replayed samples opened no threshold incident: {opened:?}");
 }
 
+/// The number of a buffer segment's file name, `seg-<n>.bin`.
+fn segment_number(name: &str) -> Option<u64> {
+    name.strip_prefix("seg-")?.strip_suffix(".bin")?.parse().ok()
+}
+
+/// Whether the cap has dropped a segment written after the hub stopped: one newer than every segment there was at the
+/// stop. An older one can also go when the hub's acknowledgements emptied it, so its going says nothing.
+fn cap_dropped_since(at_stop: &[String], now: &[String]) -> bool {
+    let Some(last_at_stop) = at_stop.iter().filter_map(|s| segment_number(s)).max() else { return false };
+    now.iter().filter_map(|s| segment_number(s)).min().is_some_and(|oldest| oldest > last_at_stop + 1)
+}
+
+#[test]
+fn only_a_segment_written_after_the_stop_going_shows_a_drop() {
+    let names = |n: &[u64]| n.iter().map(|n| format!("seg-{n:016}.bin")).collect::<Vec<_>>();
+    assert_eq!(segment_number("seg-0000000000000012.bin"), Some(12));
+    // run 51505611717: the segment with the acknowledged reports went, nothing was dropped
+    assert!(!cap_dropped_since(&names(&[0]), &names(&[1, 2])));
+    assert!(!cap_dropped_since(&names(&[0, 1]), &names(&[1, 2, 3])));
+    // the first segment after the stop is gone: the cap dropped it
+    assert!(cap_dropped_since(&names(&[0]), &names(&[2, 3, 4])));
+    // with nothing listed at the stop there is nothing to compare with
+    assert!(!cap_dropped_since(&[], &names(&[5, 6])));
+}
+
 #[test]
 fn buffer_limit_drops_oldest_with_gap_event() {
     let key = [44u8; 32];
@@ -604,23 +629,22 @@ fn buffer_limit_drops_oldest_with_gap_event() {
     let machine = probe_machine(&hub, &key, &[]);
     within(Duration::from_secs(60), "live reports", || hub.received().last().is_some_and(|r| r.1 >= 2));
     // 1500 failed units with long names make each report about 70 KB, so a segment of the 1 MB buffer holds three
-    let units = "for i in $(seq -w 1 1500); do printf '[Service]\nType=oneshot\nExecStart=/bin/false\n'         > /etc/systemd/system/rackhand-test-filler-unit-$i.service; done; systemctl daemon-reload;         systemctl start $(seq -f 'rackhand-test-filler-unit-%04g' 1 1500); true";
-    machine.root(units);
-    let before = hub.received().last().map_or(0, |r| r.1);
-    hub.stop();
-    // With the hub down nothing is acknowledged, so a segment that goes away after the stop was dropped by the cap.
-    // Reports come slower than every 5 s on a busy machine (each lists the 1500 units), so wait for that drop rather
-    // than for a fixed time.
     let segments = || {
         let ls = machine.root("ls /var/lib/rackhand-probe/buffer | grep '^seg-' | sort");
         String::from_utf8_lossy(&ls.stdout).lines().map(str::to_string).collect::<Vec<_>>()
     };
-    std::thread::sleep(Duration::from_secs(10));
-    let oldest = segments().first().cloned().unwrap_or_default();
-    assert!(!oldest.is_empty(), "the probe buffers while the hub is down");
-    within(Duration::from_secs(360), &format!("the cap dropped {oldest}"), || {
+    let units = "for i in $(seq -w 1 1500); do printf '[Service]\nType=oneshot\nExecStart=/bin/false\n'         > /etc/systemd/system/rackhand-test-filler-unit-$i.service; done; systemctl daemon-reload;         systemctl start $(seq -f 'rackhand-test-filler-unit-%04g' 1 1500); true";
+    machine.root(units);
+    let before = hub.received().last().map_or(0, |r| r.1);
+    hub.stop();
+    let at_stop = segments();
+    // With the hub down nothing is acknowledged, so a segment written after the stop that goes away was dropped by the
+    // cap. Reports come slower than every 5 s on a busy machine (each lists the 1500 units), so wait for that drop
+    // rather than for a fixed time.
+    assert!(!at_stop.is_empty(), "the probe buffers its reports");
+    within(Duration::from_secs(360), &format!("the cap dropped a segment written after {at_stop:?}"), || {
         std::thread::sleep(Duration::from_secs(5));
-        segments().first().is_some_and(|s| *s != oldest)
+        cap_dropped_since(&at_stop, &segments())
     });
     let buffer = machine.root(
         "du -sb /var/lib/rackhand-probe/buffer | cut -f1; ls -l --time-style=+%T /var/lib/rackhand-probe/buffer; \
