@@ -196,10 +196,17 @@ fn it_build(args: &[String]) -> Result<()> {
         cargo().args(["nextest", "archive", "-p", "rackhand-it", "--archive-file"]).arg(dir.join("it.tar.zst")),
     )?;
     crate::it_bins::run(&[dir.join("bins").to_string_lossy().into_owned()])?;
-    std::fs::copy(std::env::current_exe()?, dir.join("xtask"))?;
+    std::fs::copy(running_exe("self"), dir.join("xtask")).context("copying the running xtask")?;
     let nextest = which("cargo-nextest").context("cargo-nextest is not on PATH")?;
     std::fs::copy(nextest, dir.join("cargo-nextest"))?;
     Ok(())
+}
+
+/// The executable process `pid` (`self` for this one) runs, readable even after the file it started from was replaced on
+/// disk, as a concurrent build in a shared target directory does: `current_exe` then names a path that is gone.
+fn running_exe(pid: &str) -> PathBuf {
+    let proc = PathBuf::from(format!("/proc/{pid}/exe"));
+    if proc.exists() { proc } else { std::env::current_exe().unwrap_or_default() }
 }
 
 fn which(bin: &str) -> Option<PathBuf> {
@@ -602,6 +609,25 @@ fn perf() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_running_binary_replaced_on_disk_is_still_copied() {
+        let dir = std::env::temp_dir().join(format!("rackhand-running-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("sleeper");
+        std::fs::copy("/bin/sleep", &exe).unwrap();
+        let mut child = Command::new(&exe).arg("30").spawn().unwrap();
+        // what a concurrent build does to the binary it runs from
+        std::fs::remove_file(&exe).unwrap();
+        let copied = std::fs::copy(running_exe(&child.id().to_string()), dir.join("copy"));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(copied.is_ok(), "{copied:?}");
+        assert_eq!(std::fs::read(dir.join("copy")).unwrap(), std::fs::read("/bin/sleep").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn unknown_tier_fails_with_list_of_tiers() {
