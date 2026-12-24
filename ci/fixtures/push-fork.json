@@ -11,6 +11,7 @@
   "expect": {
     "self_hosted": false,
     "perf": false,
+    "long": false,
     "hosted_with_variable": true
   }
 }

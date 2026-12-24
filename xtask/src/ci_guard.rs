@@ -19,6 +19,9 @@ github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (
 pub const HOSTED: &str = "vars.RACKHAND_GITHUB_HOSTED == 'true'";
 /// The nightly-only clause of the performance job.
 pub const NIGHTLY: &str = "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')";
+/// The clause of the long integration tests' job (`it-long`): only a manual run that asks for them, at the end of a
+/// set of feature changes.
+pub const LONG_RUN: &str = "github.event_name == 'workflow_dispatch' && github.event.inputs.long == 'true'";
 /// Runner label set to the repository variable that says such a runner exists (T04).
 const LABEL_VARS: &[(&str, &str)] = &[
     ("sm-linux", "RACKHAND_CI_LINUX"),
@@ -91,12 +94,15 @@ pub fn parse_workflow(text: &str) -> Result<Vec<Job>> {
     Ok(out)
 }
 
-/// The condition a self-hosted job with `label` must have (`nightly` for the performance job).
-pub fn expected_condition(label: &str, nightly: bool) -> Option<String> {
+/// The condition the self-hosted job `job` with `label` must have: the nightly clause for the performance job, the
+/// long-run clause for the long integration tests.
+pub fn expected_condition(label: &str, job: &str) -> Option<String> {
     let var = LABEL_VARS.iter().find(|(l, _)| *l == label)?.1;
     let mut expected = format!("({GUARD}) && vars.{var} == 'true'");
-    if nightly {
-        expected.push_str(&format!(" && {NIGHTLY}"));
+    match job {
+        "perf" => expected.push_str(&format!(" && {NIGHTLY}")),
+        "it-long" => expected.push_str(&format!(" && {LONG_RUN}")),
+        _ => {}
     }
     Some(expected)
 }
@@ -110,7 +116,7 @@ pub fn check_self_hosted_jobs(jobs: &[Job]) -> Vec<String> {
             continue;
         }
         let label = job.labels.iter().find(|l| l.starts_with("sm-")).map(String::as_str).unwrap_or("");
-        match expected_condition(label, job.name == "perf") {
+        match expected_condition(label, &job.name) {
             Some(expected) if normalize(&job.condition) == normalize(&expected) => {}
             Some(_) => problems.push(format!("job `{}` lacks the fork guard and its runner variable", job.name)),
             None => problems.push(format!("job `{}` uses unknown runner labels {:?}", job.name, job.labels)),
@@ -167,7 +173,7 @@ pub fn check_shards(text: &str) -> Vec<String> {
     let Some(jobs) = docs.first().and_then(|d| d["jobs"].as_hash()) else { return vec!["ci.yml has no jobs".into()] };
     let mut problems = Vec::new();
     let mut runs_all = String::new();
-    let (mut timed, mut rest) = (false, false);
+    let (mut timed, mut long, mut rest) = (false, false, false);
     for (name, job) in jobs {
         let name = name.as_str().unwrap_or("?");
         let runs: Vec<&str> = job["steps"]
@@ -203,7 +209,13 @@ pub fn check_shards(text: &str) -> Vec<String> {
             if job["strategy"]["fail-fast"].as_bool() != Some(true) {
                 problems.push(format!("ci.yml: job `{name}`: `strategy.fail-fast` must be true"));
             }
-            if args.contains("--timed") { timed = true } else { rest = true }
+            if args.contains("--timed") {
+                timed = true
+            } else if args.contains("--long") {
+                long = true
+            } else {
+                rest = true
+            }
         }
     }
     for part in PARTS {
@@ -213,6 +225,9 @@ pub fn check_shards(text: &str) -> Vec<String> {
     }
     if !timed {
         problems.push("ci.yml: no job runs the timed integration tests (`ci it --timed`)".into());
+    }
+    if !long {
+        problems.push("ci.yml: no job runs the long integration tests (`ci it --long`)".into());
     }
     if !rest {
         problems.push("ci.yml: no job runs the integration tests outside the timed group (`ci it`)".into());
@@ -471,7 +486,11 @@ pub fn run() -> Result<()> {
         let ctx = Context::from_fixture(&fixture);
         let expect = &fixture["expect"];
         for job in &ci {
-            let key = if job.name == "perf" { "perf" } else { "self_hosted" };
+            let key = match job.name.as_str() {
+                "perf" => "perf",
+                "it-long" => "long",
+                _ => "self_hosted",
+            };
             let want = expect[key].as_bool().with_context(|| format!("{name}: expect.{key}"))?;
             let got = evaluate(&job.condition, &ctx, &all)?;
             if got != want {
@@ -625,7 +644,7 @@ mod tests {
     fn upstream_push_and_same_repo_pr_run_self_hosted() {
         for fixture in ["push-upstream", "pr-same-repo"] {
             let ctx = Context::from_fixture(&load_fixture(fixture).unwrap());
-            for job in ci_jobs().into_iter().filter(|j| j.name != "perf") {
+            for job in ci_jobs().into_iter().filter(|j| j.name != "perf" && j.name != "it-long") {
                 assert!(evaluate(&job.condition, &ctx, &all_vars()).unwrap(), "{fixture}: job {} skipped", job.name);
             }
         }
@@ -682,6 +701,24 @@ mod tests {
         assert_eq!(check_triggers(&format!("{no_pr}{jobs}")).len(), 1);
     }
 
+    /// The long tests run at the end of a set of feature changes: only in a manual run that asks for them.
+    #[test]
+    fn long_tests_run_only_when_a_manual_run_asks() {
+        let jobs = ci_jobs();
+        let long = jobs.iter().find(|j| j.name == "it-long").expect("ci.yml has an it-long job");
+        for fixture in ["push-upstream", "pr-same-repo", "schedule", "workflow-dispatch"] {
+            let ctx = Context::from_fixture(&load_fixture(fixture).unwrap());
+            assert!(!evaluate(&long.condition, &ctx, &all_vars()).unwrap(), "{fixture} runs the long tests");
+        }
+        let asked = Context::from_fixture(&load_fixture("workflow-dispatch-long").unwrap());
+        for job in jobs.iter().filter(|j| j.name != "perf") {
+            assert!(evaluate(&job.condition, &asked, &all_vars()).unwrap(), "a long run skips {}", job.name);
+        }
+        let plain = "on: push\njobs:\n  it-long:\n    runs-on: [self-hosted, sm-linux-docker]\n    if: ${{ (GUARD) && vars.RACKHAND_CI_DOCKER == 'true' }}\n    steps:\n      - run: echo\n"
+            .replace("GUARD", GUARD);
+        assert_eq!(check_self_hosted_jobs(&parse_workflow(&plain).unwrap()).len(), 1, "an it-long job on every run");
+    }
+
     #[test]
     fn job_without_guard_is_reported() {
         let workflow =
@@ -699,7 +736,7 @@ mod tests {
         for job in ci_jobs() {
             let runs = evaluate(&job.condition, &ctx, &vars).unwrap();
             let kvm = job.labels.iter().any(|l| l == "sm-linux-kvm");
-            assert_eq!(runs, !kvm && job.name != "perf", "job {}", job.name);
+            assert_eq!(runs, !kvm && job.name != "perf" && job.name != "it-long", "job {}", job.name);
         }
     }
 
@@ -830,6 +867,10 @@ jobs:
     runs-on: x
     strategy: { fail-fast: true, matrix: { shard: [1, 2] } }
     steps: [ { run: "./it/xtask ci it --archive it/it.tar.zst --bins it/bins --timed --partition count:${{ matrix.shard }}/2" } ]
+  it-long:
+    runs-on: x
+    strategy: { fail-fast: true, matrix: { shard: [1, 2] } }
+    steps: [ { run: "./it/xtask ci it --archive it/it.tar.zst --bins it/bins --long --partition count:${{ matrix.shard }}/2" } ]
 "#;
 
     #[test]
@@ -840,6 +881,7 @@ jobs:
             ("a shard missing", SHARDED.replace("shard: [1, 2, 3]", "shard: [1, 3]")),
             ("a fixed partition", SHARDED.replace("count:${{ matrix.shard }}/2", "count:1/2")),
             ("no timed job", SHARDED.replace(" --timed", "")),
+            ("no long job", SHARDED.replace(" --long", "")),
             (
                 "fail-fast off",
                 SHARDED.replace(

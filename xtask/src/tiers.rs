@@ -153,6 +153,14 @@ pub const RELEASE_BUILDS: &str = "package(rackhand-release) & binary(release_bui
 /// them, and `ci it` without `--timed` everything else. `ci-guard` checks the two say the same.
 pub const TIMED: &str = "test(probe_hub::) | test(callouts::) | test(checks::) | test(offline::)";
 
+/// The long tests: real-clock tests that take minutes alone by design (a 10-minute outage, a disk rule's minutes, the
+/// 3-minute grace before silence, a mail server's alerts). They run at the end of a set of feature changes, not on
+/// each (`ci it --long`, the `it-long` job of a manual run); `ci it` and `ci it --timed` leave them out.
+pub const LONG: &str = "test(=callouts::disk_rule_callouts_and_resolution) \
+    | test(=probe_hub::outage_backfills_and_live_stays_fresh) \
+    | test(=probe_hub::stopped_probe_opens_silent_warning_at_60s) \
+    | test(=offline::collects_alerts_by_lan_smtp_and_runs_runbooks)";
+
 fn lint() -> Result<()> {
     run_checked(cargo().args(["fmt", "--all", "--check"]))?;
     run_checked(cargo().args(["deny", "--log-level", "error", "check"]))
@@ -198,13 +206,14 @@ fn which(bin: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(bin)).find(|p| p.is_file())
 }
 
-/// `ci it [--archive <file> --bins <dir>] [--partition <p>] [--timed]`.
+/// `ci it [--archive <file> --bins <dir>] [--partition <p>] [--timed | --long]`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ItOptions {
     pub archive: Option<PathBuf>,
     pub bins: Option<PathBuf>,
     pub partition: Option<String>,
     pub timed: bool,
+    pub long: bool,
 }
 
 impl ItOptions {
@@ -218,18 +227,24 @@ impl ItOptions {
                 "--bins" => opts.bins = Some(value()?.into()),
                 "--partition" => opts.partition = Some(value()?.clone()),
                 "--timed" => opts.timed = true,
-                other => {
-                    bail!("unknown option `{other}` for ci it (--archive <file> --bins <dir> --partition <p> --timed)")
-                }
+                "--long" => opts.long = true,
+                other => bail!(
+                    "unknown option `{other}` for ci it (--archive <file> --bins <dir> --partition <p> --timed | --long)"
+                ),
             }
+        }
+        if opts.timed && opts.long {
+            bail!("`ci it` takes --timed or --long, not both");
         }
         Ok(opts)
     }
 
     /// The tests these options select, as a nextest filter; `None` for the whole tier.
     pub fn filter(&self) -> Option<String> {
-        if self.timed {
-            Some(TIMED.to_string())
+        if self.long {
+            Some(LONG.to_string())
+        } else if self.timed {
+            Some(format!("({TIMED}) & not ({LONG})"))
         } else if self.partition.is_some() || self.archive.is_some() {
             Some(format!("not ({TIMED})"))
         } else {
@@ -620,7 +635,8 @@ mod tests {
                 archive: Some("/a/it.tar.zst".into()),
                 bins: Some("/a/bins".into()),
                 partition: Some("count:2/3".into()),
-                timed: false
+                timed: false,
+                long: false
             }
         );
         assert_eq!(shard.filter().as_deref(), Some(format!("not ({TIMED})").as_str()));
@@ -640,10 +656,11 @@ mod tests {
             ])
         );
         let timed = ItOptions::parse(&strings(&["--partition", "count:1/2", "--timed"])).unwrap();
-        assert_eq!(timed.filter().as_deref(), Some(TIMED));
+        let short_timed = format!("({TIMED}) & not ({LONG})");
+        assert_eq!(timed.filter().as_deref(), Some(short_timed.as_str()));
         assert_eq!(
             timed.nextest_args(std::path::Path::new("/src")),
-            strings(&["-p", "rackhand-it", "--profile", "it", "--partition", "count:1/2", "-E", TIMED])
+            strings(&["-p", "rackhand-it", "--profile", "it", "--partition", "count:1/2", "-E", &short_timed])
         );
         // the whole tier, as before
         let all = ItOptions::parse(&[]).unwrap();
@@ -651,6 +668,29 @@ mod tests {
         assert_eq!(all.nextest_args(std::path::Path::new("/src")), strings(&["-p", "rackhand-it", "--profile", "it"]));
         assert!(ItOptions::parse(&strings(&["--archive"])).is_err());
         assert!(ItOptions::parse(&strings(&["--shard", "1"])).is_err());
+    }
+
+    #[test]
+    fn long_tests_run_only_in_their_own_shards() {
+        let shard = |extra: &[&str]| {
+            let mut args = vec!["--partition", "count:1/2"];
+            args.extend_from_slice(extra);
+            ItOptions::parse(&strings(&args)).unwrap().filter().unwrap()
+        };
+        assert_eq!(shard(&[]), format!("not ({TIMED})"), "the rest leave out the timed group, long tests and all");
+        assert_eq!(
+            shard(&["--timed"]),
+            format!("({TIMED}) & not ({LONG})"),
+            "the timed shards leave out the long ones"
+        );
+        assert_eq!(shard(&["--long"]), LONG);
+        assert!(ItOptions::parse(&strings(&["--timed", "--long"])).is_err(), "a shard is timed or long, not both");
+        // every long test is in the timed group, so a run of the whole tier still runs them one at a time
+        for term in LONG.split('|') {
+            let name = term.trim().trim_start_matches("test(=").trim_end_matches(')');
+            let module = name.split("::").next().unwrap();
+            assert!(TIMED.contains(&format!("test({module}::)")), "{name} is not in the timed group");
+        }
     }
 
     #[test]

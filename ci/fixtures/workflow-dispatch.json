@@ -8,6 +8,7 @@
   "expect": {
     "self_hosted": true,
     "perf": true,
+    "long": false,
     "hosted_with_variable": true
   }
 }

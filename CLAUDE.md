@@ -14,7 +14,7 @@ Everything builds and runs in WSL Ubuntu (or any Linux). Keep `CARGO_TARGET_DIR`
 | Fast tier (the regression suite) | `cargo xtask ci fast` |
 | One crate or module | `cargo nextest run -p <crate> -E 'test(<module>::)'` |
 | Integration tier (Docker) | `cargo xtask ci it` |
-| The same tiers as CI splits them (design 0003; a new binary build for the integration tests goes in `tests/it/bins.txt`) | `cargo xtask ci lint`, `ci clippy`, `ci unit`, `ci builds`, `ci it-build <dir>`, `ci it --archive <dir>/it.tar.zst --bins <dir>/bins --partition count:k/N [--timed]` |
+| The same tiers as CI splits them (design 0003; a new binary build for the integration tests goes in `tests/it/bins.txt`) | `cargo xtask ci lint`, `ci clippy`, `ci unit`, `ci builds`, `ci it-build <dir>`, `ci it --archive <dir>/it.tar.zst --bins <dir>/bins --partition count:k/N [--timed \| --long]`; the long tests run in CI only at the end of a set of feature changes: `gh workflow run ci.yml --ref <branch> -f long=true` |
 | Network and eBPF tiers (QEMU with KVM) | `cargo xtask ci net`, `cargo xtask ci ebpf` |
 | Windows tier (cross build and Pester) | `cargo xtask ci win` |
 | Performance tier | `cargo xtask ci perf` |

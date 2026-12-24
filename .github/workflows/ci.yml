@@ -9,7 +9,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  # the long integration tests run at the end of a set of feature changes, when no more tasks are open for it, not on
+  # each change: `gh workflow run ci.yml --ref <branch> -f long=true`
   workflow_dispatch:
+    inputs:
+      long:
+        description: Also run the long integration tests (the end of a set of feature changes)
+        type: boolean
+        default: false
   schedule:
     - cron: "17 4 * * *"
 
@@ -105,7 +112,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ci/cancel-run.sh
-  # the tests that run one at a time (nextest's `timed` group), among them the real-clock tests (D222)
+  # the short tests that run one at a time (nextest's `timed` group, D222)
   it-timed:
     runs-on: [self-hosted, sm-linux-docker]
     if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' }}
@@ -113,8 +120,8 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        shard: [1, 2, 3]
-    timeout-minutes: 45
+        shard: [1, 2]
+    timeout-minutes: 30
     permissions:
       contents: read
       actions: write # the fail-fast step cancels the run
@@ -125,10 +132,39 @@ jobs:
         with:
           name: it
           path: ${{ runner.temp }}/it
-      - name: cargo xtask ci it --timed (shard ${{ matrix.shard }} of 3)
+      - name: cargo xtask ci it --timed (shard ${{ matrix.shard }} of 2)
         run: |
           chmod +x "$RUNNER_TEMP"/it/xtask "$RUNNER_TEMP"/it/cargo-nextest "$RUNNER_TEMP"/it/bins/*
-          "$RUNNER_TEMP"/it/xtask ci it --archive "$RUNNER_TEMP"/it/it.tar.zst --bins "$RUNNER_TEMP"/it/bins --timed --partition count:${{ matrix.shard }}/3
+          "$RUNNER_TEMP"/it/xtask ci it --archive "$RUNNER_TEMP"/it/it.tar.zst --bins "$RUNNER_TEMP"/it/bins --timed --partition count:${{ matrix.shard }}/2
+      - name: Fail fast
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ci/cancel-run.sh
+  # the long real-clock tests, one per job, in a manual run that asks for them (`long`): minutes each by design
+  it-long:
+    runs-on: [self-hosted, sm-linux-docker]
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' && github.event_name == 'workflow_dispatch' && github.event.inputs.long == 'true' }}
+    needs: it-build
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [1, 2, 3, 4]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write # the fail-fast step cancels the run
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The integration build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: it
+          path: ${{ runner.temp }}/it
+      - name: cargo xtask ci it --long (test ${{ matrix.shard }} of 4)
+        run: |
+          chmod +x "$RUNNER_TEMP"/it/xtask "$RUNNER_TEMP"/it/cargo-nextest "$RUNNER_TEMP"/it/bins/*
+          "$RUNNER_TEMP"/it/xtask ci it --archive "$RUNNER_TEMP"/it/it.tar.zst --bins "$RUNNER_TEMP"/it/bins --long --partition count:${{ matrix.shard }}/4
       - name: Fail fast
         if: failure()
         env:
