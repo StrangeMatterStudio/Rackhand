@@ -78,6 +78,29 @@ fn connected_on(c: &Container, version: &str) -> bool {
     s["state"] == "connected" && s["version"] == version
 }
 
+/// Whether `state` says the probe connected as `version` at or after `since_ms`: a probe that never starts doesn't
+/// rewrite the file, so an older `connected` is the version that ran before.
+fn connected_since(state: &serde_json::Value, version: &str, since_ms: i64) -> bool {
+    state["state"] == "connected"
+        && state["version"] == version
+        && state["at_ms"].as_i64().is_some_and(|at| at >= since_ms)
+}
+
+/// The time now, in milliseconds since the epoch: the machines' containers share this host's clock.
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
+}
+
+#[test]
+fn a_state_written_before_the_switch_is_not_a_connection() {
+    let at = |ms: i64| serde_json::json!({ "state": "connected", "version": "0.1.0", "at_ms": ms });
+    // run 51512683601: the state of the 0.1.0 probe from before the switch was still there
+    assert!(!connected_since(&at(1_000), "0.1.0", 2_000));
+    assert!(connected_since(&at(2_500), "0.1.0", 2_000));
+    assert!(!connected_since(&at(2_500), "0.1.1", 2_000));
+    assert!(!connected_since(&serde_json::json!({ "state": "connected", "version": "0.1.0" }), "0.1.0", 2_000));
+}
+
 fn sha256(c: &Container, path: &str) -> String {
     sh(c, &format!("sha256sum {path} | cut -d' ' -f1"))
 }
@@ -141,9 +164,10 @@ mod probe {
         let broken = b"#!/bin/sh\nexit 1\n";
         publish(&lab.hub, broken, "0.1.1");
         within(Duration::from_secs(300), "the guard switched to the new slot", || link(c) == "probe-b");
-        let switched = Instant::now();
-        within(Duration::from_secs(180), "back on slot A, connected as 0.1.0", || {
-            link(c) == "probe-a" && connected_on(c, "0.1.0")
+        let (switched, switched_ms) = (Instant::now(), now_ms());
+        // the state the 0.1.0 probe wrote before the switch is still there: the restored one must write its own
+        within(Duration::from_secs(180), "back on slot A, connected as 0.1.0 since the switch", || {
+            link(c) == "probe-a" && connected_since(&state(c), "0.1.0", switched_ms)
         });
         assert!(switched.elapsed() < Duration::from_secs(180), "restored in {:?}", switched.elapsed());
         assert_eq!(sh(c, &format!("{LIB}/rackhand-probe --version")), "rackhand-probe 0.1.0");
