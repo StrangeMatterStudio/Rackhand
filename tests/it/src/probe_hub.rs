@@ -630,10 +630,12 @@ fn buffer_limit_drops_oldest_with_gap_event() {
     };
     let units = "for i in $(seq -w 1 1500); do printf '[Service]\nType=oneshot\nExecStart=/bin/false\n'         > /etc/systemd/system/rackhand-test-filler-unit-$i.service; done; systemctl daemon-reload;         systemctl start $(seq -f 'rackhand-test-filler-unit-%04g' 1 1500); true";
     machine.root(units);
-    let before = hub.received().last().map_or(0, |r| r.1);
+    let received_before = hub.received();
+    let before = received_before.last().map_or(0, |r| r.1);
     hub.stop();
     // read again from the stopped hub's database: it may have taken reports while it stopped
-    let last_received = hub.received().last().map_or(0, |r| r.1);
+    let received_at_stop = hub.received();
+    let last_received = received_at_stop.last().map_or(0, |r| r.1);
     // Reports come slower than every 5 s on a busy machine (each lists the 1500 units), so wait for the cap's first
     // drop rather than for a fixed time.
     within(Duration::from_secs(360), &format!("the cap dropped report {}", last_received + 1), || {
@@ -644,14 +646,19 @@ fn buffer_limit_drops_oldest_with_gap_event() {
         "du -sb /var/lib/rackhand-probe/buffer | cut -f1; ls -l --time-style=+%T /var/lib/rackhand-probe/buffer; \
          cat /run/rackhand-probe/probe.state; echo; \
          echo \"failed filler units: $(systemctl list-units --state=failed --no-legend 'rackhand-test-filler-unit-*' | wc -l)\"; \
-         journalctl -u rackhand-probe --no-pager | tail -5",
+         journalctl -u rackhand-probe --no-pager | tail -5; \
+         for f in /var/lib/rackhand-probe/buffer/seg-*; do \
+           echo \"$f: epoch $(od -An -tu8 -j4 -N8 --endian=big $f) first seq $(od -An -tu8 -j12 -N8 --endian=big $f)\"; done",
     );
     let out = String::from_utf8_lossy(&buffer.stdout);
     let bytes: u64 = out.lines().next().unwrap_or_default().trim().parse().unwrap_or(0);
     // the cap drops whole segments (a quarter of it each), so a full buffer holds between three quarters and all of it
     assert!(
         (768 * 1024..=1024 * 1024).contains(&bytes),
-        "the buffer filled to its cap: {bytes} bytes; reports before the stop: {before}\n{out}"
+        "the buffer filled to its cap: {bytes} bytes; reports before the stop: {before}\n\
+         received before the stop {received_before:?}, after it {received_at_stop:?}\n{out}\n\
+         hub log:\n{}",
+        hub.log().lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
     );
     hub.start();
     let mut gaps = Vec::new();
