@@ -266,7 +266,7 @@ mod operator {
             .arg("--runner")
             .arg(format!("fake:{}", script_path.display()))
             .args(["--max-jobs", "2"])
-            .env("RUST_LOG", "info,rackhand=debug,rackhand_operator=debug")
+            .env("RACKHAND_LOG", "info,rackhand=debug,rackhand_operator=debug")
             .stdout(Stdio::from(out.try_clone().unwrap()))
             .stderr(Stdio::from(out))
             .spawn()
@@ -371,7 +371,7 @@ mod operator {
         assert_eq!(job(&alpha.db, &ja).1.as_deref(), Some("resolved"));
     }
 
-    /// What the hub holds for a failure message: its jobs, incidents and incident events.
+    /// What the hub holds for a failure message: its jobs and how they ended, incidents and incident events.
     fn hub_state(db: &Db) -> String {
         let rows = |sql: &str| -> Vec<String> {
             db.readers()
@@ -382,10 +382,11 @@ mod operator {
                 .unwrap_or_else(|e| vec![format!("({e})")])
         };
         format!(
-            "\njobs: {:?}\nincidents: {:?}\nincident events: {:?}\n",
+            "\njobs: {:?}\njob summaries: {:?}\nincidents: {:?}\nincident events: {:?}\n",
             rows(
                 "SELECT kind || ' ' || name || ' ' || state || ' ' || coalesce(outcome, '-') FROM jobs ORDER BY rowid"
             ),
+            rows("SELECT data FROM audit_log WHERE action = 'job.summary' ORDER BY seq"),
             rows("SELECT kind || ' ' || state FROM incidents ORDER BY rowid"),
             rows("SELECT kind FROM incident_events ORDER BY rowid")
         )
