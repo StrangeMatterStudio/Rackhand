@@ -266,7 +266,7 @@ mod operator {
             .arg("--runner")
             .arg(format!("fake:{}", script_path.display()))
             .args(["--max-jobs", "2"])
-            .env("RUST_LOG", "info")
+            .env("RUST_LOG", "info,rackhand=debug,rackhand_operator=debug")
             .stdout(Stdio::from(out.try_clone().unwrap()))
             .stderr(Stdio::from(out))
             .spawn()
@@ -318,7 +318,7 @@ mod operator {
     async fn when_connected(hub: &InHub, op: &OperatorProcess) {
         until(
             Duration::from_secs(40),
-            || format!("the operator connected: {}", op.log()),
+            || format!("the operator connected: {}{}", hub_state(&hub.db), op.log()),
             || !hub.assist.connected_operators().is_empty(),
         )
         .await;
@@ -359,7 +359,7 @@ mod operator {
         };
         until(
             Duration::from_secs(60),
-            || format!("both jobs succeeded: {}", op.log()),
+            || format!("both jobs succeeded: alpha{}beta{}{}", hub_state(&alpha.db), hub_state(&beta.db), op.log()),
             || job(&alpha.db, &ja).0 == "succeeded" && job(&beta.db, &jb).0 == "succeeded",
         )
         .await;
@@ -369,6 +369,26 @@ mod operator {
         // each hub saw its own machines through the operator, and never the other's
         assert!(!ta.contains("beta") && !tb.contains("alpha"), "alpha: {ta}\nbeta: {tb}");
         assert_eq!(job(&alpha.db, &ja).1.as_deref(), Some("resolved"));
+    }
+
+    /// What the hub holds for a failure message: its jobs, incidents and incident events.
+    fn hub_state(db: &Db) -> String {
+        let rows = |sql: &str| -> Vec<String> {
+            db.readers()
+                .with(|c| {
+                    let mut s = c.prepare(sql)?;
+                    s.query_map([], |r| r.get(0))?.collect()
+                })
+                .unwrap_or_else(|e| vec![format!("({e})")])
+        };
+        format!(
+            "\njobs: {:?}\nincidents: {:?}\nincident events: {:?}\n",
+            rows(
+                "SELECT kind || ' ' || name || ' ' || state || ' ' || coalesce(outcome, '-') FROM jobs ORDER BY rowid"
+            ),
+            rows("SELECT kind || ' ' || state FROM incidents ORDER BY rowid"),
+            rows("SELECT kind FROM incident_events ORDER BY rowid")
+        )
     }
 
     fn approvals(db: &Db) -> Vec<(String, String, String)> {
@@ -407,7 +427,7 @@ mod operator {
         for (n, runbook) in ["step-one", "step-two"].iter().enumerate() {
             until(
                 Duration::from_secs(40),
-                || format!("an approval for {runbook}: {}", op.log()),
+                || format!("an approval for {runbook}: {}{}", hub_state(&hub.db), op.log()),
                 || approvals(&hub.db).len() > n,
             )
             .await;
@@ -426,7 +446,7 @@ mod operator {
         }
         until(
             Duration::from_secs(60),
-            || format!("the job finished: {}", op.log()),
+            || format!("the job finished: {}{}", hub_state(&hub.db), op.log()),
             || job(&hub.db, &job_id).0 == "succeeded",
         )
         .await;
@@ -532,7 +552,7 @@ mod operator {
         let db = hub.db.clone();
         until(
             Duration::from_secs(60),
-            || format!("the patch-failure job: {}", op.log()),
+            || format!("the patch-failure job: {}{}", hub_state(&hub.db), op.log()),
             || {
                 db.readers()
                     .with(|c| {
