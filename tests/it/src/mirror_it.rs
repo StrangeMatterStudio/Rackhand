@@ -130,7 +130,12 @@ cmd = ["/usr/bin/true"]
             Some(line.as_bytes()),
         );
         assert!(w.status.success());
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // sshd starts with the container; on a busy machine it can take longer than a fixed wait
+        let start = std::time::Instant::now();
+        while tokio::net::TcpStream::connect(format!("{ip}:22")).await.is_err() {
+            assert!(start.elapsed() < Duration::from_secs(60), "the git server's sshd did not listen within 60 s");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         (server, format!("ssh://git@{ip}/srv/git/rackhand.git"))
     }
 
@@ -141,7 +146,8 @@ cmd = ["/usr/bin/true"]
         let (lib, _changes) = Library::new(db.clone(), Audit::new(db.writer()));
         let m = mirror(&db, &vault, url, "lost-tree");
         lib.save(Kind::Runbook, "compose-restart", RUNBOOK, "admin", now_ms()).await.unwrap();
-        assert!(matches!(m.sync("admin: add runbook/compose-restart").await, MirrorAlert::Pushed { .. }));
+        let first = m.sync("admin: add runbook/compose-restart").await;
+        assert!(matches!(first, MirrorAlert::Pushed { .. }), "{first:?}");
         // the hub loses its work tree (a restore onto a new disk); the next change still pushes
         std::fs::remove_dir_all(&m.workdir).unwrap();
         let edited = RUNBOOK.replace("Restart one", "Restart a");
@@ -168,7 +174,8 @@ cmd = ["/usr/bin/true"]
             ..mirror(&db, &vault, url, "pin")
         };
         lib.save(Kind::Runbook, "compose-restart", RUNBOOK, "admin", now_ms()).await.unwrap();
-        assert!(matches!(m.sync("admin: add runbook/compose-restart").await, MirrorAlert::Pushed { .. }));
+        let first = m.sync("admin: add runbook/compose-restart").await;
+        assert!(matches!(first, MirrorAlert::Pushed { .. }), "{first:?}");
         let pinned = config::hub(&db).unwrap().git_mirror.unwrap().host_fingerprint;
         assert!(pinned.as_ref().is_some_and(|f| f.len() == 64), "the first push's host key is stored: {pinned:?}");
         // a server with another key (here: the pin changed under it) fails the push
