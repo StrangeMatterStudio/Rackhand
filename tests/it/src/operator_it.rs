@@ -27,9 +27,10 @@ fn t(s: &str) -> Value {
     Value::Text(s.into())
 }
 
-/// Short: a job's socket goes under it, and a Unix socket path is at most 107 bytes.
+/// Short, under `/tmp` whatever `TMPDIR` says: a job's socket goes under it, a Unix socket path is at most 107 bytes,
+/// and a CI runner's per-job temporary directory alone can take half of that.
 fn temp(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("rh-op-{name}-{}", std::process::id()));
+    let dir = PathBuf::from("/tmp").join(format!("rh-op-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -279,8 +280,9 @@ mod operator {
     fn host(name: &str) -> Host {
         let dir = temp(name);
         let dirs = rackhand_operator::state::Dirs(dir.join("state"));
-        // a longer temporary directory would fail every job of the operator, not this test's assertion
-        rackhand_operator::bridge::check_sockets_dir(&dirs.sockets()).expect("TMPDIR is short enough for the test");
+        // a deeper directory would fail every job of the operator, not this test's assertion
+        rackhand_operator::bridge::check_sockets_dir(&dirs.sockets())
+            .expect("the operator's directory is short enough");
         let id = rackhand_net::key::load_or_create(&dirs.node_key()).unwrap().public().to_string();
         Host { dirs, id, dir }
     }

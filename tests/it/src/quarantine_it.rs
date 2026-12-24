@@ -86,7 +86,23 @@ fn nftables_only_hub_paths_and_dhcp_then_removed() {
     let made = machine.root(own);
     assert!(made.status.success(), "nftables in the container: {}", text(&made));
     let own_before = text(&machine.root("nft list table inet other_t"));
-    std::thread::sleep(std::time::Duration::from_secs(1));
+    // the three servers answer before anything is measured: on a busy runner they take more than a moment to listen
+    let start = std::time::Instant::now();
+    loop {
+        let waiting: Vec<&str> = [
+            (!can_get(&stranger, &machine_ip, 22)).then_some("the machine's port 22"),
+            (!can_get(&machine, &stranger_ip, 8080)).then_some("the stranger's port 8080"),
+            (!can_get(&machine, &hub_ip, 8081)).then_some("the hub's port 8081"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if waiting.is_empty() {
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(30), "not listening after 30 s: {waiting:?}");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 
     // before: everything reaches everything
     assert!(can_get(&stranger, &machine_ip, 22) && can_ping(&stranger, &machine_ip));
