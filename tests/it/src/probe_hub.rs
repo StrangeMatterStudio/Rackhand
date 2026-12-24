@@ -603,12 +603,25 @@ fn buffer_limit_drops_oldest_with_gap_event() {
     let mut hub = hub_with("buffer", &key, "[probe]\ninterval_s = 5\nbuffer_max_mb = 1\n");
     let machine = probe_machine(&hub, &key, &[]);
     within(Duration::from_secs(60), "live reports", || hub.received().last().is_some_and(|r| r.1 >= 2));
-    // 1500 failed units with long names make each report about 70 KB, so the 1 MB buffer fills in about a minute
+    // 1500 failed units with long names make each report about 70 KB, so a segment of the 1 MB buffer holds three
     let units = "for i in $(seq -w 1 1500); do printf '[Service]\nType=oneshot\nExecStart=/bin/false\n'         > /etc/systemd/system/rackhand-test-filler-unit-$i.service; done; systemctl daemon-reload;         systemctl start $(seq -f 'rackhand-test-filler-unit-%04g' 1 1500); true";
     machine.root(units);
     let before = hub.received().last().map_or(0, |r| r.1);
     hub.stop();
-    std::thread::sleep(Duration::from_secs(180));
+    // With the hub down nothing is acknowledged, so a segment that goes away after the stop was dropped by the cap.
+    // Reports come slower than every 5 s on a busy machine (each lists the 1500 units), so wait for that drop rather
+    // than for a fixed time.
+    let segments = || {
+        let ls = machine.root("ls /var/lib/rackhand-probe/buffer | grep '^seg-' | sort");
+        String::from_utf8_lossy(&ls.stdout).lines().map(str::to_string).collect::<Vec<_>>()
+    };
+    std::thread::sleep(Duration::from_secs(10));
+    let oldest = segments().first().cloned().unwrap_or_default();
+    assert!(!oldest.is_empty(), "the probe buffers while the hub is down");
+    within(Duration::from_secs(360), &format!("the cap dropped {oldest}"), || {
+        std::thread::sleep(Duration::from_secs(5));
+        segments().first().is_some_and(|s| *s != oldest)
+    });
     let buffer = machine.root(
         "du -sb /var/lib/rackhand-probe/buffer | cut -f1; ls -l --time-style=+%T /var/lib/rackhand-probe/buffer; \
          cat /run/rackhand-probe/probe.state; echo; \
