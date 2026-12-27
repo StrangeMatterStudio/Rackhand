@@ -45,29 +45,18 @@ jobs:
     runs-on: [self-hosted, sm-linux]
     if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_LINUX == 'true' }}
     timeout-minutes: 20
-    permissions:
-      contents: read
-      actions: write # the fail-fast step cancels the run
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Toolchain
         run: ci/setup-toolchain.sh deny
       - name: cargo xtask ci lint
         run: cargo xtask ci lint
-      - name: Fail fast
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ci/cancel-run.sh
   # builds the integration tests and the binaries they use once, for the shards below (D220); listed first of the
   # large jobs so the shards start as early as possible
   it-build:
     runs-on: [self-hosted, sm-linux-docker-large]
     if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' }}
     timeout-minutes: 45
-    permissions:
-      contents: read
-      actions: write # the fail-fast step cancels the run
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Toolchain
@@ -81,11 +70,6 @@ jobs:
           retention-days: 1
           if-no-files-found: error
           overwrite: true
-      - name: Fail fast
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ci/cancel-run.sh
   it:
     runs-on: [self-hosted, sm-linux-docker]
     if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' }}
@@ -95,9 +79,6 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     timeout-minutes: 30
-    permissions:
-      contents: read
-      actions: write # the fail-fast step cancels the run
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: The integration build
@@ -109,11 +90,6 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP"/it/xtask "$RUNNER_TEMP"/it/cargo-nextest "$RUNNER_TEMP"/it/bins/*
           "$RUNNER_TEMP"/it/xtask ci it --archive "$RUNNER_TEMP"/it/it.tar.zst --bins "$RUNNER_TEMP"/it/bins --partition count:${{ matrix.shard }}/4
-      - name: Fail fast
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ci/cancel-run.sh
   # the short tests that run one at a time (nextest's `timed` group, D222)
   it-timed:
     runs-on: [self-hosted, sm-linux-docker]
@@ -124,9 +100,6 @@ jobs:
       matrix:
         shard: [1, 2]
     timeout-minutes: 30
-    permissions:
-      contents: read
-      actions: write # the fail-fast step cancels the run
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: The integration build
@@ -138,11 +111,6 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP"/it/xtask "$RUNNER_TEMP"/it/cargo-nextest "$RUNNER_TEMP"/it/bins/*
           "$RUNNER_TEMP"/it/xtask ci it --archive "$RUNNER_TEMP"/it/it.tar.zst --bins "$RUNNER_TEMP"/it/bins --timed --partition count:${{ matrix.shard }}/2
-      - name: Fail fast
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ci/cancel-run.sh
   # the long real-clock tests, one per job, before a release (a `v*` tag) and in a manual run that asks for them
   # (`long`): minutes each by design
   it-long:
@@ -154,9 +122,6 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     timeout-minutes: 30
-    permissions:
-      contents: read
-      actions: write # the fail-fast step cancels the run
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: The integration build
@@ -168,101 +133,61 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP"/it/xtask "$RUNNER_TEMP"/it/cargo-nextest "$RUNNER_TEMP"/it/bins/*
           "$RUNNER_TEMP"/it/xtask ci it --archive "$RUNNER_TEMP"/it/it.tar.zst --bins "$RUNNER_TEMP"/it/bins --long --partition count:${{ matrix.shard }}/4
-      - name: Fail fast
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ci/cancel-run.sh
   clippy:
     runs-on: [self-hosted, sm-linux-docker-large]
     if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' }}
     timeout-minutes: 30
-    permissions:
-      contents: read
-      actions: write # the fail-fast step cancels the run
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Toolchain
         run: ci/setup-toolchain.sh
       - name: cargo xtask ci clippy
         run: cargo xtask ci clippy
-      - name: Fail fast
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ci/cancel-run.sh
   unit:
     runs-on: [self-hosted, sm-linux-docker-large]
     if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' }}
     timeout-minutes: 30
-    permissions:
-      contents: read
-      actions: write # the fail-fast step cancels the run
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Toolchain
         run: ci/setup-toolchain.sh nextest
       - name: cargo xtask ci unit
         run: cargo xtask ci unit
-      - name: Fail fast
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ci/cancel-run.sh
   builds:
     runs-on: [self-hosted, sm-linux-docker-large]
     if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' }}
     timeout-minutes: 45
-    permissions:
-      contents: read
-      actions: write # the fail-fast step cancels the run
+    env:
+      RACKHAND_RELEASE_BUILD_DIR: /cache/target/release-builds
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Toolchain
         run: ci/setup-toolchain.sh nextest pwsh
+      # compile work first, in a step of its own: the release build tests then only run the programs (D225)
+      - name: cargo xtask ci verifier-builds
+        run: cargo xtask ci verifier-builds
       - name: cargo xtask ci builds
         run: cargo xtask ci builds
-      - name: Fail fast
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ci/cancel-run.sh
   net:
     runs-on: [self-hosted, sm-linux-kvm]
     if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_KVM == 'true' }}
     timeout-minutes: 60
-    permissions:
-      contents: read
-      actions: write # the fail-fast step cancels the run
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Toolchain
         run: ci/setup-toolchain.sh vmtest
       - name: cargo xtask ci net
         run: cargo xtask ci net
-      - name: Fail fast
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ci/cancel-run.sh
   ebpf:
     runs-on: [self-hosted, sm-linux-kvm]
     if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_KVM == 'true' }}
     timeout-minutes: 60
-    permissions:
-      contents: read
-      actions: write # the fail-fast step cancels the run
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Toolchain
         run: ci/setup-toolchain.sh vmtest ebpf
       - name: cargo xtask ci ebpf
         run: cargo xtask ci ebpf
-      - name: Fail fast
-        if: failure()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: ci/cancel-run.sh
   perf:
     runs-on: [self-hosted, sm-linux-kvm]
     if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_KVM == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
@@ -273,6 +198,23 @@ jobs:
         run: ci/setup-toolchain.sh nextest
       - name: cargo xtask ci perf
         run: cargo xtask ci perf
+  # fail fast across the run (design 0003, D226): a job that fails finishes as failed, then this one cancels the rest, so
+  # only those show as cancelled. The smallest runner, polling the jobs list; it ends once every other job has finished.
+  fail-fast:
+    runs-on: [self-hosted, sm-linux]
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_LINUX == 'true' }}
+    timeout-minutes: 70
+    permissions:
+      contents: read
+      actions: write # lists this run's jobs and cancels the run
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: ci
+      - name: Watch the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ci/fail-fast.sh
   runners-linux:
     runs-on: [self-hosted, sm-linux]
     if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_LINUX == 'true' }}

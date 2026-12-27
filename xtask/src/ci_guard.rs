@@ -238,6 +238,82 @@ pub fn check_shards(text: &str) -> Vec<String> {
 
 /// That `TIMED`, which `ci it --timed` runs and `ci it` leaves out, is exactly the `timed` group of the `it` profile
 /// in `.config/nextest.toml`.
+/// Fail fast across the run (D226): the `fail-fast` job on the smallest runner watches the run and cancels it once a job
+/// has finished as failed, so that job keeps its failed mark. It is the only job that may cancel the run: no other job
+/// has `actions` permissions or runs a cancel of its own, which would mark itself cancelled too.
+pub fn check_fail_fast(text: &str) -> Vec<String> {
+    let Ok(docs) = YamlLoader::load_from_str(text) else { return vec!["ci.yml doesn't parse".into()] };
+    let Some(jobs) = docs.first().and_then(|d| d["jobs"].as_hash()) else { return vec!["ci.yml has no jobs".into()] };
+    let mut problems = Vec::new();
+    let mut watcher = false;
+    for (name, job) in jobs {
+        let name = name.as_str().unwrap_or("?");
+        let runs: Vec<&str> = job["steps"]
+            .as_vec()
+            .map(|steps| steps.iter().filter_map(|s| s["run"].as_str()).collect())
+            .unwrap_or_default();
+        let actions = &job["permissions"]["actions"];
+        if name == "fail-fast" {
+            watcher = true;
+            let labels: Vec<&str> =
+                job["runs-on"].as_vec().map(|l| l.iter().filter_map(Yaml::as_str).collect()).unwrap_or_default();
+            if labels != ["self-hosted", "sm-linux"] {
+                problems.push(format!("ci.yml: job `fail-fast` must run on [self-hosted, sm-linux], not {labels:?}"));
+            }
+            if actions.as_str() != Some("write") {
+                problems.push("ci.yml: job `fail-fast` needs `permissions.actions: write`".into());
+            }
+            if !runs.iter().any(|r| r.trim() == "ci/fail-fast.sh") {
+                problems.push("ci.yml: job `fail-fast` must run ci/fail-fast.sh".into());
+            }
+            continue;
+        }
+        if !actions.is_badvalue() {
+            problems.push(format!("ci.yml: job `{name}` sets `actions` permissions: only `fail-fast` cancels the run"));
+        }
+        if runs.iter().any(|r| r.contains("/cancel") || r.contains("cancel-run") || r.contains("fail-fast.sh")) {
+            problems.push(format!("ci.yml: job `{name}` cancels the run itself, which marks it cancelled, not failed"));
+        }
+    }
+    if !watcher {
+        problems.push("ci.yml has no `fail-fast` job: a failure wouldn't stop the run".into());
+    }
+    problems
+}
+
+/// The release build tests run cargo themselves, so they alone get 5 minutes in the `ci` profile (D225); every other
+/// test keeps the profile's 2. The override's filter must be the one `ci builds` runs.
+pub fn check_build_test_limit(nextest_toml: &str) -> Vec<String> {
+    let Ok(config) = nextest_toml.parse::<toml::Table>() else {
+        return vec![".config/nextest.toml doesn't parse".into()];
+    };
+    let overrides = config
+        .get("profile")
+        .and_then(|p| p.get("ci"))
+        .and_then(|p| p.get("overrides"))
+        .and_then(|o| o.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let limit = |o: &toml::Value| {
+        let t = o.get("slow-timeout")?;
+        let period = t.get("period")?.as_str()?.strip_suffix('s')?.parse::<i64>().ok()?;
+        Some(period * t.get("terminate-after")?.as_integer()?)
+    };
+    let mut problems = Vec::new();
+    match overrides.as_slice() {
+        [o] if o.get("filter").and_then(|f| f.as_str()) == Some(crate::tiers::RELEASE_BUILDS) => {
+            if limit(o) != Some(300) {
+                problems.push("the `ci` profile's release build tests must get 5 minutes".into());
+            }
+        }
+        _ => problems.push(format!(
+            "the `ci` profile must have one override, for `{}` (the release build tests) alone",
+            crate::tiers::RELEASE_BUILDS
+        )),
+    }
+    problems
+}
+
 pub fn check_timed_group(nextest_toml: &str) -> Vec<String> {
     use std::collections::BTreeSet;
     let terms = |filter: &str| -> BTreeSet<String> { filter.split('|').map(|t| t.trim().to_string()).collect() };
@@ -472,7 +548,10 @@ pub fn run() -> Result<()> {
     let ci_text = std::fs::read_to_string(root.join(".github/workflows/ci.yml"))?;
     problems.extend(check_triggers(&ci_text));
     problems.extend(check_shards(&ci_text));
-    problems.extend(check_timed_group(&std::fs::read_to_string(root.join(".config/nextest.toml"))?));
+    let nextest = std::fs::read_to_string(root.join(".config/nextest.toml"))?;
+    problems.extend(check_timed_group(&nextest));
+    problems.extend(check_build_test_limit(&nextest));
+    problems.extend(check_fail_fast(&ci_text));
     problems.extend(check_hosted_jobs(&hosted));
     problems.extend(check_release_workflow(&std::fs::read_to_string(root.join(".github/workflows/release.yml"))?));
 
@@ -731,6 +810,59 @@ mod tests {
         let problems = check_self_hosted_jobs(&jobs);
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("sneaky"));
+    }
+
+    fn ci_text() -> String {
+        std::fs::read_to_string(crate::workspace_root().join(".github/workflows/ci.yml")).unwrap()
+    }
+
+    /// D226: the watcher alone cancels the run, from the smallest runner; a test job that cancels the run itself, or a
+    /// missing watcher, is reported.
+    #[test]
+    fn only_the_watcher_cancels_the_run() {
+        let text = ci_text();
+        assert_eq!(check_fail_fast(&text), Vec::<String>::new());
+        let with = |from: &str, to: &str| {
+            let changed = text.replacen(from, to, 1);
+            assert_ne!(changed, text, "{from:?} isn't in ci.yml");
+            check_fail_fast(&changed)
+        };
+        // a test job that cancels the run in a step of its own, with the permission to
+        let cancels = with(
+            "      - name: cargo xtask ci builds\n",
+            "      - name: Fail fast\n        if: failure()\n        run: curl -X POST .../cancel\n      - name: cargo xtask ci builds\n",
+        );
+        assert!(cancels.iter().any(|p| p.contains("job `builds` cancels")), "{cancels:?}");
+        let allowed = with(
+            "    env:\n      RACKHAND_RELEASE_BUILD_DIR",
+            "    permissions:\n      actions: write\n    env:\n      RACKHAND_RELEASE_BUILD_DIR",
+        );
+        assert!(allowed.iter().any(|p| p.contains("job `builds` sets `actions`")), "{allowed:?}");
+        // the watcher on a large runner, without its permission, or gone
+        assert_eq!(
+            with(
+                "  fail-fast:\n    runs-on: [self-hosted, sm-linux]\n",
+                "  fail-fast:\n    runs-on: [self-hosted, sm-linux-docker-large]\n"
+            )
+            .len(),
+            1
+        );
+        assert_eq!(with("      actions: write # lists", "      actions: read # lists").len(), 1);
+        assert!(with("  fail-fast:\n", "  watch:\n").iter().any(|p| p.contains("no `fail-fast` job")));
+    }
+
+    /// D225: the release build tests get 5 minutes in the `ci` profile, and nothing else does.
+    #[test]
+    fn only_the_release_build_tests_get_five_minutes() {
+        let toml = std::fs::read_to_string(crate::workspace_root().join(".config/nextest.toml")).unwrap();
+        assert_eq!(check_build_test_limit(&toml), Vec::<String>::new());
+        let with = |from: &str, to: &str| {
+            let changed = toml.replacen(from, to, 1);
+            assert_ne!(changed, toml, "{from:?} isn't in nextest.toml");
+            check_build_test_limit(&changed)
+        };
+        assert_eq!(with("terminate-after = 5 }\n\n[profile.it]", "terminate-after = 2 }\n\n[profile.it]").len(), 1);
+        assert_eq!(with("filter = 'package(rackhand-release) & binary(release_build)'", "filter = 'all()'").len(), 1);
     }
 
     #[test]

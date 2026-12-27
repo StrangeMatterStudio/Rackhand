@@ -108,16 +108,19 @@ runners-* (each profile) ──────────────────�
   `cargo xtask ci-guard`.
 - **`unit`** on `sm-linux-docker-large`: builds and runs the fast tier's tests (2.2 minutes of tests in the baseline).
   The three `release_build` tests, which build the hub in release mode themselves, run in `builds` instead.
-- **`builds`** on `sm-linux-docker-large`: the Windows tier and the `release_build` tests (both are compile work).
+- **`builds`** on `sm-linux-docker-large`: the Windows tier and the `release_build` tests (both are compile work). The
+  tests' builds of the verifier are made first, in a step of their own (`cargo xtask ci verifier-builds`), so the tests
+  only run the programs; as build tests they get 5 minutes, every other test 2 (D225).
 
 The four large jobs still run one at a time while that profile admits one job across nodes (section 8). Each is
 shorter than today's `fast` or `it`, so a failure shows sooner, and they run side by side once Zeus admits one large
 job per node.
 - **`net`, `ebpf`** on `sm-linux-kvm`: unchanged commands, turned on by `RACKHAND_CI_KVM=true` (approved). Split
   further only if a measured run is over 5 minutes of test time.
-- **Fail fast:** each matrix has `fail-fast: true`, and a failing test job cancels the rest of the run through the
-  Actions API (job permission `actions: write`, for this repository's own pushes and pull requests only; the fork
-  guard is unchanged).
+- **Fail fast:** each matrix has `fail-fast: true`, and the `fail-fast` job, on the smallest runner (`sm-linux`), watches
+  the run: once a job has finished as failed, it cancels the rest through the Actions API (job permission
+  `actions: write`, its alone; for this repository's own pushes and pull requests only; the fork guard is unchanged).
+  The failed job keeps its failed mark, and only the jobs still running or waiting show as cancelled (D226).
 - **Triggers:** `push` to `main` only, `pull_request`, the nightly schedule and manual runs. Concurrency cancels an
   older run of the same pull request; runs on `main` always finish.
 - **Coverage test:** `cargo xtask ci-guard` gains a check that the shard filters together select every test of the
@@ -148,6 +151,8 @@ The numbers of shards (M, K) are set from the integration tier's measured test t
 | D222 | Real-clock tests run in jobs of their own and are listed as exceptions with their measured time, not shortened | Problem 7; never weaken a test to save time |
 | D224 | The long tests (minutes each alone by design: the disk rule's callouts, the 10-minute outage, the silent-machine warning after its 3-minute grace, the offline mail alerts) run only on a release tag (`v*`, whose `ci` run the maintainer waits for before signing) and in a manual run with `long` (`gh workflow run ci.yml --ref <branch> -f long=true`), one per job; every pull request, push to `main` and nightly run has the short tests | The owner, 2026-12-24: long tests run before every release, and once at the end of a group of feature changes when no more of its tasks are open, not on each change; short tests run on every change in about 5 minutes. No job holding one of them could be near 5 minutes (deviation 6) |
 | D223 | When the integration tests run inside a container on the Docker daemon they use (a CI runner), their containers join the test process's own network and reach it at its own address there; on the daemon's host nothing changes (default bridge, its gateway) | Plan S1: in CI the runner container is on the `runners` network, isolated from the default bridge, and the bridge's gateway is the VM, so tests that connected to a container hung for 600 s and containers could not fetch from the test. A test that names its own network (`offline`) keeps it. Trade-off: in CI the test containers share the `runners` network with other jobs' runners, as those runners already share it with each other |
+| D225 | The `release_build` tests' builds of the verifier are made ahead in the `builds` job, in a step of their own (`cargo xtask ci verifier-builds` into `$RACKHAND_RELEASE_BUILD_DIR`, the same commands the tests run), and those tests alone get 5 minutes in the `ci` profile | Dec 24 to 27: three cold builds side by side took 113 to 120 s each on a large runner, and `release_build_pins_only_the_release_keys` hit the 2-minute limit (approved by the owner 2026-12-27) |
+| D226 | A failure stops the run from a watcher job, not from the failed job: `fail-fast` polls the run attempt's jobs every 15 s and cancels the run once one has finished as failed; it ends by itself when every other job has finished | A job that cancelled the run from its own failure step was marked cancelled too, so the failed test didn't show (approved by the owner 2026-12-27) |
 
 ## 7. Measured result
 
