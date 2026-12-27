@@ -22,6 +22,7 @@ pub enum Tier {
     Clippy,
     Unit,
     Builds,
+    VerifierBuilds,
     ItBuild,
 }
 
@@ -39,6 +40,11 @@ const TIERS: &[(&str, Tier, &str)] = &[
     ("clippy", Tier::Clippy, "CI: clippy, dependency rules and the workflow guards"),
     ("unit", Tier::Unit, "CI: the fast tier's tests but the release builds"),
     ("builds", Tier::Builds, "CI: the Windows tier and the release build tests"),
+    (
+        "verifier-builds",
+        Tier::VerifierBuilds,
+        "CI: the release build tests' builds of the verifier, made ahead into $RACKHAND_RELEASE_BUILD_DIR",
+    ),
     (
         "it-build",
         Tier::ItBuild,
@@ -79,6 +85,7 @@ pub fn run(args: &[String]) -> Result<()> {
         Tier::Clippy => clippy(),
         Tier::Unit => unit(),
         Tier::Builds => builds(),
+        Tier::VerifierBuilds => verifier_builds(),
         Tier::ItBuild => it_build(&args[1..]),
     }
 }
@@ -179,6 +186,45 @@ fn unit() -> Result<()> {
 fn builds() -> Result<()> {
     win()?;
     run_checked(cargo().args(["nextest", "run", "--profile", "ci", "-E", RELEASE_BUILDS]))
+}
+
+/// The builds of the verifier that the `release_build` tests make (name, `RACKHAND_RELEASE=1`, features), in the
+/// directories they make them in. The `both` build is meant to fail: a release build can't have the test keys.
+pub const VERIFIER_BUILDS: &[(&str, bool, &[&str])] =
+    &[("lab", false, &["test-keys"]), ("release", true, &[]), ("both", true, &["test-keys"])];
+
+/// `ci verifier-builds`: the `release_build` tests' cargo builds, made ahead in `$RACKHAND_RELEASE_BUILD_DIR` with the
+/// same command and settings, so the tests' own cargo runs find them fresh and only run the programs (D225). Compile
+/// work in a step of its own; the tests then fit their limit.
+fn verifier_builds() -> Result<()> {
+    let dir = PathBuf::from(
+        std::env::var_os("RACKHAND_RELEASE_BUILD_DIR")
+            .context("ci verifier-builds needs RACKHAND_RELEASE_BUILD_DIR")?,
+    );
+    let manifest = workspace_root().join("crates/rackhand-release/Cargo.toml");
+    for (name, release, features) in VERIFIER_BUILDS {
+        let mut cmd = cargo();
+        cmd.args(["build", "--bin", "rackhand-verify", "--manifest-path"])
+            .arg(&manifest)
+            .arg("--target-dir")
+            .arg(dir.join(name));
+        if !features.is_empty() {
+            cmd.arg("--features").arg(features.join(","));
+        }
+        // the same settings as the test's builds (crates/rackhand-release/tests/release_build.rs)
+        cmd.env_remove("RACKHAND_RELEASE").env_remove("CARGO_ENCODED_RUSTFLAGS").env_remove("RUSTFLAGS");
+        if *release {
+            cmd.env("RACKHAND_RELEASE", "1");
+        }
+        let ok = cmd.status().with_context(|| format!("running cargo for the {name} build"))?.success();
+        match (*name, ok) {
+            ("both", true) => bail!("the `both` build (RACKHAND_RELEASE=1 with test-keys) must fail"),
+            ("both", false) => println!("verifier build `both`: refused, as it must be"),
+            (_, true) => println!("verifier build `{name}`: built"),
+            (_, false) => bail!("the verifier build `{name}` failed"),
+        }
+    }
+    Ok(())
 }
 
 /// What `ci unit` runs: the `ci` profile's tests but the release builds.

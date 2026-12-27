@@ -15,7 +15,18 @@ fn manifest() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")
 }
 
+/// Where the build `name` goes. With `RACKHAND_RELEASE_BUILD_DIR` set (CI's `builds` job, after `cargo xtask ci
+/// verifier-builds` built them there), the builds are already made and the test's own cargo run finds them fresh; without
+/// it, a directory of this test run's own.
 fn target(name: &str) -> PathBuf {
+    match std::env::var_os("RACKHAND_RELEASE_BUILD_DIR") {
+        Some(dir) => PathBuf::from(dir).join(name),
+        None => scratch(name),
+    }
+}
+
+/// A directory of this test run's own, for the files a test signs and checks.
+fn scratch(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("rackhand-release-build-{name}-{}", std::process::id()))
 }
 
@@ -46,7 +57,7 @@ fn test_key(name: &str) -> SigningKey {
 }
 
 fn signed_file(name: &str) -> (PathBuf, PathBuf) {
-    let dir = target(&format!("files-{name}"));
+    let dir = scratch(&format!("files-{name}"));
     std::fs::create_dir_all(&dir).unwrap();
     let (file, sig) = (dir.join("artifact"), dir.join("artifact.minisig"));
     std::fs::write(&file, b"an artifact").unwrap();
@@ -83,9 +94,9 @@ fn a_release_build_with_the_test_keys_cannot_be_made() {
 #[test]
 fn verify_checks_a_release_directory_against_its_signed_manifest() {
     use rackhand_release::manifest::Manifest;
-    let (ok, log, verify) = build("manifest-lab", false, &["test-keys"]);
+    let (ok, log, verify) = build("lab", false, &["test-keys"]);
     assert!(ok, "{log}");
-    let dir = target("release-dir");
+    let dir = scratch("release-dir");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("install.sh"), b"#!/bin/sh\n").unwrap();

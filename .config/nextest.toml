@@ -15,6 +15,11 @@ default-filter = "not test(release::slow_tests::)"
 slow-timeout = { period = "30s", terminate-after = 4 }
 junit = { path = "junit.xml" }
 
+# The release build tests (`ci builds`) run cargo themselves: build tests, so 5 minutes (D225). Every other test keeps 2.
+[[profile.ci.overrides]]
+filter = 'package(rackhand-release) & binary(release_build)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 [profile.it]
 retries = 0
 fail-fast = false
