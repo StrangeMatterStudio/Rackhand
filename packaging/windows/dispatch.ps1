@@ -8,7 +8,11 @@ its pattern as a whole; a string starting with `-` is refused, as on Linux (E51)
   otherwise the script's own.
 
 Built-ins, taking JSON too: `job-start`, `job-status` and `job-clean` run a script as a scheduled task of its own, so that a
-dropped connection doesn't stop it (detached steps), and report on it the way the Linux wrapper does.
+dropped connection doesn't stop it (detached steps), and report on it the way the Linux wrapper does: `starting` until the
+task's runner has recorded itself, `running` while that process lives, `exited` with the code it wrote, and `lost` when it
+went away without writing one (a reboot, the task ended, a crash; D231).
+
+Dot-sourced (`. dispatch.ps1`), it only defines its functions, for the tests.
 #>
 param(
     [string]$Root = (Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Rackhand'),
@@ -78,11 +82,12 @@ function Get-Call([string]$Name, [string]$Json) {
         if ($wanted -notcontains $key) { Stop-Dispatch 2 "no such argument: $key" }
     }
     $call = [ordered]@{}
-    foreach ($name in $wanted) {
-        if (-not $given.Contains($name)) { Stop-Dispatch 2 "missing argument: $name" }
-        $checked = Test-Argument $name $schema.params.$name $given[$name]
+    # not `$name`: names are case-blind, and that would be `$Name`, the script's (D231)
+    foreach ($param in $wanted) {
+        if (-not $given.Contains($param)) { Stop-Dispatch 2 "missing argument: $param" }
+        $checked = Test-Argument $param $schema.params.$param $given[$param]
         if ($checked.ContainsKey('Error')) { Stop-Dispatch 2 $checked.Error }
-        $call[$name] = $checked.Value
+        $call[$param] = $checked.Value
     }
     return @{ Script = $script; Arguments = $call; Name = $Name }
 }
@@ -123,17 +128,83 @@ function Start-Job-Detached([string]$Json) {
     $call = Get-Call ([string]$body.script) $argsJson
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $line = "$($call.Name) $argsJson"
+    $file = { param($Name) Quote-Single (Join-Path $dir $Name) }
+    # The runner first records which process it is (its pid and start time, as UTC ticks), so that `job-status` can tell
+    # it still runs; then the step; then its exit code. Both records are written whole and renamed into place, so a poll
+    # never reads half of one (D231). This runs in Windows PowerShell 5.1 as SYSTEM.
     $runner = @(
-        "& $(Quote-Single $PSCommandPath) -Root $(Quote-Single $Root) -JobsDir $(Quote-Single $JobsDir) -Command $(Quote-Single $line) *> $(Quote-Single (Join-Path $dir 'out.txt'))"
-        "Set-Content -LiteralPath $(Quote-Single (Join-Path $dir 'exit.txt')) -Value `$LASTEXITCODE"
+        "Set-Content -LiteralPath $(& $file 'runner.tmp') -Value (`"`$PID `" + (Get-Process -Id `$PID).StartTime.ToUniversalTime().Ticks)"
+        "Move-Item -LiteralPath $(& $file 'runner.tmp') -Destination $(& $file 'runner.txt') -Force"
+        "& $(Quote-Single $PSCommandPath) -Root $(Quote-Single $Root) -JobsDir $(Quote-Single $JobsDir) -Command $(Quote-Single $line) *> $(& $file 'out.txt')"
+        "Set-Content -LiteralPath $(& $file 'exit.tmp') -Value `$LASTEXITCODE"
+        "Move-Item -LiteralPath $(& $file 'exit.tmp') -Destination $(& $file 'exit.txt') -Force"
     ) -join "`r`n"
     Set-Content -LiteralPath (Join-Path $dir 'run.ps1') -Value $runner
+    # Says this job's runner records itself: until it has, the step is `starting`, not one from an older dispatcher.
+    Set-Content -LiteralPath (Join-Path $dir 'dispatched.txt') -Value ([DateTime]::UtcNow.ToString('o'))
     $name = 'Rackhand-' + ([string]$body.job -replace '/', '_')
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + (Join-Path $dir 'run.ps1') + '"')
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -RunLevel Highest
     Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -Force | Out-Null
     Start-ScheduledTask -TaskName $name
     exit 0
+}
+
+# When a process started, as UTC ticks; $null when there is no such process, -1 when it lives but its start can't be read.
+function Get-ProcessStart([int]$Id) {
+    try { $process = Get-Process -Id $Id -ErrorAction Stop } catch { return $null }
+    try { $start = $process.StartTime } catch { $start = $null }
+    if ($null -eq $start) { return [long]-1 }
+    return $start.ToUniversalTime().Ticks
+}
+
+# Whether the runner recorded in `runner.txt` ("<pid> <start ticks>") is still that process: the same pid with the same
+# start time, so a pid taken by another process since (after a reboot) is not taken for it. Two reads of one process's
+# start may differ by up to a second: exact on Windows, a few milliseconds apart on Linux, where .NET works it out from
+# the boot time.
+function Test-Runner([string]$Record) {
+    $parts = @("$Record".Trim() -split '\s+')
+    $id = 0; $ticks = [long]0
+    if ($parts.Count -ne 2 -or -not [int]::TryParse($parts[0], [ref]$id) -or -not [long]::TryParse($parts[1], [ref]$ticks)) { return $false }
+    $now = Get-ProcessStart $id
+    if ($null -eq $now) { return $false }
+    # it lives, and whether it is the same process can't be told: running, as before D231
+    if ($now -eq -1) { return $true }
+    return [Math]::Abs($now - $ticks) -le [long]10000000
+}
+
+# A file's whole text, or $null when it isn't there or can't be read just now.
+function Read-JobFile([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    try { return [IO.File]::ReadAllText($Path) } catch { return $null }
+}
+
+# The recorded exit code: @{ Code = <int or $null> } once the file holds one, $null while it isn't there (or, written by
+# an older runner, is still being written).
+function Read-JobExit([string]$Dir) {
+    $text = Read-JobFile (Join-Path $Dir 'exit.txt')
+    if ($null -eq $text) { return $null }
+    $code = 0
+    if ([int]::TryParse($text.Trim(), [ref]$code)) { return @{ Code = $code } }
+    return @{ Code = $null; Partial = $true }
+}
+
+# A started job's state and exit code (D231), the way the Linux wrapper judges it by its supervisor (D229).
+function Get-JobState([string]$Dir) {
+    $exit = Read-JobExit $Dir
+    if ($null -ne $exit -and -not $exit.ContainsKey('Partial')) { return @{ State = 'exited'; Exit = $exit.Code } }
+    $record = Read-JobFile (Join-Path $Dir 'runner.txt')
+    if ($null -eq $record) {
+        # Not recorded yet: this dispatcher's runner hasn't started, or the job is an older dispatcher's, which has no
+        # record and is running until its exit code is there.
+        if (Test-Path -LiteralPath (Join-Path $Dir 'dispatched.txt')) { return @{ State = 'starting'; Exit = $null } }
+        return @{ State = 'running'; Exit = $null }
+    }
+    if (Test-Runner $record) { return @{ State = 'running'; Exit = $null } }
+    # Gone: it may have written the exit code since the first look, or went away without (rebooted, ended, crashed).
+    $exit = Read-JobExit $Dir
+    if ($null -ne $exit) { return @{ State = 'exited'; Exit = $exit.Code } }
+    return @{ State = 'lost'; Exit = $null }
 }
 
 function Get-JobStatus([string]$Json) {
@@ -143,13 +214,8 @@ function Get-JobStatus([string]$Json) {
     $state = 'unknown'; $exit = $null; $text = ''; $next = $offset
     if (Test-Path -LiteralPath $dir) {
         $outFile = Join-Path $dir 'out.txt'
-        $exitFile = Join-Path $dir 'exit.txt'
-        if (Test-Path -LiteralPath $exitFile) {
-            $state = 'exited'
-            $exit = [int](Get-Content -LiteralPath $exitFile -Raw).Trim()
-        } else {
-            $state = 'running'
-        }
+        $judged = Get-JobState $dir
+        $state = $judged.State; $exit = $judged.Exit
         if (Test-Path -LiteralPath $outFile) {
             $bytes = [IO.File]::ReadAllBytes($outFile)
             if ($offset -lt $bytes.Length) {
@@ -174,15 +240,17 @@ function Remove-Job-Detached([string]$Json) {
 
 # ---- the request -------------------------------------------------------------------------------------------------------------
 
-if ([string]::IsNullOrWhiteSpace($Command)) { Stop-Dispatch 126 'no command' }
-if ($Command.Length -gt 8192 -or $Command -match '[\x00-\x08\x0a-\x1f\x7f]') { Stop-Dispatch 126 'not a request' }
-if ($Command.Trim() -notmatch '^(?<name>[a-z][a-z0-9-]{0,63})(?:\s+(?<json>\{.*\}))?$') { Stop-Dispatch 126 'expected <script-name> <json-args>' }
-$requestedName = $Matches['name']
-$requestedJson = if ($Matches.ContainsKey('json')) { $Matches['json'] } else { '' }
+if ($MyInvocation.InvocationName -ne '.') {
+    if ([string]::IsNullOrWhiteSpace($Command)) { Stop-Dispatch 126 'no command' }
+    if ($Command.Length -gt 8192 -or $Command -match '[\x00-\x08\x0a-\x1f\x7f]') { Stop-Dispatch 126 'not a request' }
+    if ($Command.Trim() -notmatch '^(?<name>[a-z][a-z0-9-]{0,63})(?:\s+(?<json>\{.*\}))?$') { Stop-Dispatch 126 'expected <script-name> <json-args>' }
+    $requestedName = $Matches['name']
+    $requestedJson = if ($Matches.ContainsKey('json')) { $Matches['json'] } else { '' }
 
-switch ($requestedName) {
-    'job-start' { Start-Job-Detached $requestedJson }
-    'job-status' { Get-JobStatus $requestedJson }
-    'job-clean' { Remove-Job-Detached $requestedJson }
-    default { Invoke-Call (Get-Call $requestedName $requestedJson) }
+    switch ($requestedName) {
+        'job-start' { Start-Job-Detached $requestedJson }
+        'job-status' { Get-JobStatus $requestedJson }
+        'job-clean' { Remove-Job-Detached $requestedJson }
+        default { Invoke-Call (Get-Call $requestedName $requestedJson) }
+    }
 }
