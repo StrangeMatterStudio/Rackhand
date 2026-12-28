@@ -1,0 +1,18 @@
+{
+  "description": "A release: a v* tag pushed in the upstream repository, which runs the long tests too",
+  "github": {
+    "repository": "StrangeMatterStudio/Rackhand",
+    "event_name": "push",
+    "ref": "refs/tags/v0.1.0",
+    "ref_type": "tag",
+    "event": {
+      "ref": "refs/tags/v0.1.0"
+    }
+  },
+  "expect": {
+    "self_hosted": true,
+    "perf": false,
+    "long": true,
+    "hosted_with_variable": true
+  }
+}

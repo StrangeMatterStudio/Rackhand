@@ -1,0 +1,241 @@
+# CI on the maintainers' self-hosted runners (design 13, D37, D108).
+# Every job carries the fork guard: it runs only for this repository's pushes, scheduled and manual runs, and pull
+# requests from branches of this repository; never for forks. Each runner label set is also gated by a repository
+# variable that says such a runner exists (T04). `cargo xtask ci-guard` checks all of this against ci/fixtures/.
+name: ci
+
+# One run per push (D218): a branch with a pull request gets its run from `pull_request`, so `push` is for `main` only,
+# and for release tags, whose run has the long integration tests too (D224).
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  # the long integration tests also run at the end of a set of feature changes, when no more tasks are open for it, not
+  # on each change: `gh workflow run ci.yml --ref <branch> -f long=true`
+  workflow_dispatch:
+    inputs:
+      long:
+        description: Also run the long integration tests (the end of a set of feature changes)
+        type: boolean
+        default: false
+  schedule:
+    - cron: "17 4 * * *"
+
+permissions:
+  contents: read
+
+# a newer push to a pull request makes the older run useless; runs on main always finish
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_HOME: /cache/cargo
+  RUSTUP_HOME: /cache/rustup
+  CARGO_TARGET_DIR: /cache/target
+  CARGO_BUILD_JOBS: "4"
+  CARGO_TERM_COLOR: always
+  # line tables only (D220): backtraces keep file and line, the integration build is a third the size
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
+jobs:
+  lint:
+    runs-on: [self-hosted, sm-linux]
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_LINUX == 'true' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        run: ci/setup-toolchain.sh deny
+      - name: cargo xtask ci lint
+        run: cargo xtask ci lint
+  # builds the integration tests and the binaries they use once, for the shards below (D220); listed first of the
+  # large jobs so the shards start as early as possible
+  it-build:
+    runs-on: [self-hosted, sm-linux-docker-large]
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        run: ci/setup-toolchain.sh nextest
+      - name: cargo xtask ci it-build
+        run: cargo xtask ci it-build "$RUNNER_TEMP/it"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: it
+          path: ${{ runner.temp }}/it
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+  it:
+    runs-on: [self-hosted, sm-linux-docker]
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' }}
+    needs: it-build
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [1, 2, 3, 4]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The integration build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: it
+          path: ${{ runner.temp }}/it
+      - name: cargo xtask ci it (shard ${{ matrix.shard }} of 4)
+        run: |
+          chmod +x "$RUNNER_TEMP"/it/xtask "$RUNNER_TEMP"/it/cargo-nextest "$RUNNER_TEMP"/it/bins/*
+          "$RUNNER_TEMP"/it/xtask ci it --archive "$RUNNER_TEMP"/it/it.tar.zst --bins "$RUNNER_TEMP"/it/bins --partition count:${{ matrix.shard }}/4
+  # the short tests that run one at a time (nextest's `timed` group, D222)
+  it-timed:
+    runs-on: [self-hosted, sm-linux-docker]
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' }}
+    needs: it-build
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [1, 2]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The integration build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: it
+          path: ${{ runner.temp }}/it
+      - name: cargo xtask ci it --timed (shard ${{ matrix.shard }} of 2)
+        run: |
+          chmod +x "$RUNNER_TEMP"/it/xtask "$RUNNER_TEMP"/it/cargo-nextest "$RUNNER_TEMP"/it/bins/*
+          "$RUNNER_TEMP"/it/xtask ci it --archive "$RUNNER_TEMP"/it/it.tar.zst --bins "$RUNNER_TEMP"/it/bins --timed --partition count:${{ matrix.shard }}/2
+  # the long real-clock tests, one per job, before a release (a `v*` tag) and in a manual run that asks for them
+  # (`long`): minutes each by design
+  it-long:
+    runs-on: [self-hosted, sm-linux-docker]
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && github.event.inputs.long == 'true')) }}
+    needs: it-build
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [1, 2, 3, 4]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The integration build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: it
+          path: ${{ runner.temp }}/it
+      - name: cargo xtask ci it --long (test ${{ matrix.shard }} of 4)
+        run: |
+          chmod +x "$RUNNER_TEMP"/it/xtask "$RUNNER_TEMP"/it/cargo-nextest "$RUNNER_TEMP"/it/bins/*
+          "$RUNNER_TEMP"/it/xtask ci it --archive "$RUNNER_TEMP"/it/it.tar.zst --bins "$RUNNER_TEMP"/it/bins --long --partition count:${{ matrix.shard }}/4
+  clippy:
+    runs-on: [self-hosted, sm-linux-docker-large]
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        run: ci/setup-toolchain.sh
+      - name: cargo xtask ci clippy
+        run: cargo xtask ci clippy
+  unit:
+    runs-on: [self-hosted, sm-linux-docker-large]
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        run: ci/setup-toolchain.sh nextest
+      - name: cargo xtask ci unit
+        run: cargo xtask ci unit
+  builds:
+    runs-on: [self-hosted, sm-linux-docker-large]
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' }}
+    timeout-minutes: 45
+    env:
+      RACKHAND_RELEASE_BUILD_DIR: /cache/target/release-builds
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        run: ci/setup-toolchain.sh nextest pwsh
+      # compile work first, in a step of its own: the release build tests then only run the programs (D225)
+      - name: cargo xtask ci verifier-builds
+        run: cargo xtask ci verifier-builds
+      - name: cargo xtask ci builds
+        run: cargo xtask ci builds
+  net:
+    runs-on: [self-hosted, sm-linux-kvm]
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_KVM == 'true' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        run: ci/setup-toolchain.sh vmtest
+      - name: cargo xtask ci net
+        run: cargo xtask ci net
+  ebpf:
+    runs-on: [self-hosted, sm-linux-kvm]
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_KVM == 'true' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        run: ci/setup-toolchain.sh vmtest ebpf
+      - name: cargo xtask ci ebpf
+        run: cargo xtask ci ebpf
+  perf:
+    runs-on: [self-hosted, sm-linux-kvm]
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_KVM == 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain
+        run: ci/setup-toolchain.sh nextest
+      - name: cargo xtask ci perf
+        run: cargo xtask ci perf
+  # fail fast across the run (design 0003, D226): a job that fails finishes as failed, then this one cancels the rest, so
+  # only those show as cancelled. The smallest runner, polling the jobs list; it ends once every other job has finished.
+  fail-fast:
+    runs-on: [self-hosted, sm-linux]
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_LINUX == 'true' }}
+    timeout-minutes: 70
+    permissions:
+      contents: read
+      actions: write # lists this run's jobs and cancels the run
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: ci
+      - name: Watch the run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ci/fail-fast.sh
+  runners-linux:
+    runs-on: [self-hosted, sm-linux]
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_LINUX == 'true' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Runner facts
+        run: ci/runner-facts.sh
+  runners-docker:
+    runs-on: [self-hosted, sm-linux-docker-large]
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_DOCKER == 'true' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Runner facts
+        run: ci/runner-facts.sh
+  runners-kvm:
+    runs-on: [self-hosted, sm-linux-kvm]
+    if: ${{ (github.repository == 'StrangeMatterStudio/Rackhand' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))) && vars.RACKHAND_CI_KVM == 'true' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Runner facts
+        run: ci/runner-facts.sh

@@ -1,0 +1,16 @@
+{
+  "description": "A manual run in the upstream repository that asks for the long tests (the end of a set of feature changes)",
+  "github": {
+    "repository": "StrangeMatterStudio/Rackhand",
+    "event_name": "workflow_dispatch",
+    "event": {
+      "inputs": { "long": "true" }
+    }
+  },
+  "expect": {
+    "self_hosted": true,
+    "perf": true,
+    "long": true,
+    "hosted_with_variable": true
+  }
+}
