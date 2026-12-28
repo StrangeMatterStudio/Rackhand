@@ -564,9 +564,9 @@ fn outage_backfills_and_live_stays_fresh() {
     // hub held up to `held` at its stop and the probe buffered `buffered` since; at least that much must come back
     // as one range from 1.
     let held = hub.received().last().map_or(0, |r| r.1);
-    let probe_state: serde_json::Value =
-        serde_json::from_str(String::from_utf8_lossy(&state.stdout).lines().next().unwrap_or_default())
-            .unwrap_or_default();
+    // read on its own: the file has no newline at its end, so anything printed after it shares its line
+    let probe_state = machine.root("cat /run/rackhand-probe/probe.state");
+    let probe_state: serde_json::Value = serde_json::from_slice(&probe_state.stdout).unwrap_or_default();
     let buffered = probe_state["buffered"].as_u64().unwrap_or(0);
     assert!(buffered > 0, "the probe buffered reports during the outage: {probe_state}");
     let newest = held + buffered;
