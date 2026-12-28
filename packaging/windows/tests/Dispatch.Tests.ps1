@@ -23,11 +23,58 @@ if ($name -eq 'fail') { exit 7 }
     # a script without a schema is not a script the dispatcher knows
     Set-Content -LiteralPath (Join-Path $Root 'scripts/no-schema.ps1') -Value 'Add-Content -LiteralPath (Join-Path $PSScriptRoot "../ran.txt") -Value "no-schema"'
 
+    # a script that runs until it is stopped, for a runner that dies in the middle of a step
+    Set-Content -LiteralPath (Join-Path $Root 'scripts/wait-long.ps1') -Value 'param([int]$secs) "waiting"; Start-Sleep $secs'
+    Set-Content -LiteralPath (Join-Path $Root 'schemas/wait-long.json') -Value '{"script":"wait-long","params":{"secs":{"type":"int","pattern":"[0-9]{1,3}"}}}'
+    # detached jobs keep their files here
+    $script:Jobs = Join-Path $Root 'jobs'
+    New-Item -ItemType Directory -Path $Jobs | Out-Null
+
     function script:Invoke-Dispatch([string]$Command) {
-        $out = & $Pwsh -NoProfile -File $Dispatch -Root $Root -Command $Command 2>&1 | Out-String
+        $out = & $Pwsh -NoProfile -File $Dispatch -Root $Root -JobsDir $Jobs -Command $Command 2>&1 | Out-String
         [pscustomobject]@{ Code = $LASTEXITCODE; Output = $out }
     }
     function script:Mark-Count { if (Test-Path -LiteralPath $Mark) { @(Get-Content -LiteralPath $Mark).Count } else { 0 } }
+
+    # `job-status` of one job, as the hub reads it
+    function script:Get-Status([string]$Job) {
+        $r = Invoke-Dispatch ('job-status {"job":"' + $Job + '","offset":0}')
+        $r.Code | Should -Be 0 -Because $r.Output
+        $r.Output | ConvertFrom-Json
+    }
+    # A job's folder as a dispatcher would leave it: the runner script and the given files, nothing else.
+    function script:New-JobFolder([string]$Job, [hashtable]$Files = @{}) {
+        $dir = Join-Path $Jobs ($Job -replace '/', '_')
+        New-Item -ItemType Directory -Path $dir | Out-Null
+        Set-Content -LiteralPath (Join-Path $dir 'run.ps1') -Value '# the runner'
+        foreach ($name in $Files.Keys) { [IO.File]::WriteAllText((Join-Path $dir $name), $Files[$name]) }
+        $dir
+    }
+    # `<pid> <start ticks>` as a runner records itself
+    function script:Get-RunnerRecord([System.Diagnostics.Process]$Process, [long]$Shift = 0) {
+        "$($Process.Id) $($Process.StartTime.ToUniversalTime().Ticks + $Shift)"
+    }
+    # the record of a runner that has gone: a process started, recorded and stopped
+    function script:Get-GoneRecord {
+        $p = Start-Process -FilePath $Pwsh -ArgumentList '-NoProfile', '-c', 'Start-Sleep 60' -PassThru
+        $record = Get-RunnerRecord $p
+        Stop-Process -Id $p.Id -Force
+        $p.WaitForExit()
+        $record
+    }
+    # `job-start` with the Task Scheduler stubbed: leaves the job's folder and runner, starts nothing
+    function script:Start-DetachedStub([string]$Body) {
+        $stub = @"
+function New-ScheduledTaskAction { param(`$Execute, `$Argument) }
+function New-ScheduledTaskPrincipal { param(`$UserId, `$RunLevel) }
+function Register-ScheduledTask { param(`$TaskName, `$Action, `$Principal, [switch]`$Force) }
+function Start-ScheduledTask { param(`$TaskName) }
+. '$($Dispatch.Replace("'", "''"))' -Root '$($Root.Replace("'", "''"))' -JobsDir '$($Jobs.Replace("'", "''"))'
+Start-Job-Detached '$($Body.Replace("'", "''"))'
+"@
+        $out = & $Pwsh -NoProfile -c $stub 2>&1 | Out-String
+        $LASTEXITCODE | Should -Be 0 -Because $out
+    }
 }
 
 AfterAll {
@@ -98,5 +145,115 @@ Describe 'Dispatch.Tests' {
         $r = Invoke-Dispatch 'job-status {"job":"j1/s1","offset":0}'
         $r.Code | Should -Be 0
         ($r.Output | ConvertFrom-Json).state | Should -Be 'unknown'
+    }
+
+    It 'a job whose runner lives is running' {
+        $null = New-JobFolder 'j-alive/s1' @{ 'dispatched.txt' = 'x'; 'runner.txt' = (Get-RunnerRecord (Get-Process -Id $PID)) }
+        $s = Get-Status 'j-alive/s1'
+        $s.state | Should -Be 'running'
+        $s.exit_code | Should -BeNullOrEmpty
+    }
+
+    It 'a job whose runner went away without an exit code is lost' {
+        $null = New-JobFolder 'j-gone/s1' @{ 'dispatched.txt' = 'x'; 'runner.txt' = (Get-GoneRecord) }
+        (Get-Status 'j-gone/s1').state | Should -Be 'lost'
+    }
+
+    It 'a pid taken by another process since is not the runner' {
+        # this process's pid, with a start three hours before its own: the runner had it before a reboot
+        $null = New-JobFolder 'j-reused/s1' @{ 'dispatched.txt' = 'x'; 'runner.txt' = (Get-RunnerRecord (Get-Process -Id $PID) -Shift ([TimeSpan]::FromHours(-3).Ticks)) }
+        (Get-Status 'j-reused/s1').state | Should -Be 'lost'
+        # a record that isn't one says nothing lives
+        $null = New-JobFolder 'j-garbled/s1' @{ 'dispatched.txt' = 'x'; 'runner.txt' = 'not a record' }
+        (Get-Status 'j-garbled/s1').state | Should -Be 'lost'
+    }
+
+    It 'a job whose runner wrote its exit code and ended is exited' {
+        $null = New-JobFolder 'j-done/s1' @{ 'dispatched.txt' = 'x'; 'runner.txt' = (Get-GoneRecord); 'exit.txt' = "3`r`n" }
+        $s = Get-Status 'j-done/s1'
+        $s.state | Should -Be 'exited'
+        $s.exit_code | Should -Be 3
+    }
+
+    It 'a runner that writes its exit code just before it goes is exited, not lost' {
+        . $Dispatch -Root $Root -JobsDir $Jobs
+        $dir = New-JobFolder 'j-race/s1' @{ 'dispatched.txt' = 'x'; 'runner.txt' = '4242 1' }
+        # between the first look at exit.txt and the look at the process, the runner writes its code and ends
+        Mock Get-ProcessStart { [IO.File]::WriteAllText((Join-Path $dir 'exit.txt'), "0`r`n"); $null }.GetNewClosure()
+        $s = Get-JobState $dir
+        $s.State | Should -Be 'exited'
+        $s.Exit | Should -Be 0
+        Should -Invoke Get-ProcessStart -Times 1 -Exactly
+    }
+
+    It 'a runner whose start time can''t be read is taken as running' {
+        . $Dispatch -Root $Root -JobsDir $Jobs
+        $dir = New-JobFolder 'j-denied/s1' @{ 'dispatched.txt' = 'x'; 'runner.txt' = '4242 1' }
+        Mock Get-ProcessStart { [long]-1 }
+        (Get-JobState $dir).State | Should -Be 'running'
+    }
+
+    It 'a job whose runner hasn''t started yet is starting' {
+        $null = New-JobFolder 'j-starting/s1' @{ 'dispatched.txt' = 'x' }
+        $s = Get-Status 'j-starting/s1'
+        $s.state | Should -Be 'starting'
+        $s.exit_code | Should -BeNullOrEmpty
+    }
+
+    It 'a job started by an older dispatcher keeps the old rule' {
+        # no record of its runner and none expected: running until its exit code is there
+        $null = New-JobFolder 'j-old/s1'
+        (Get-Status 'j-old/s1').state | Should -Be 'running'
+        $null = New-JobFolder 'j-old/s2' @{ 'exit.txt' = "0`r`n" }
+        $s = Get-Status 'j-old/s2'
+        $s.state | Should -Be 'exited'
+        $s.exit_code | Should -Be 0
+    }
+
+    It 'an exit code still being written never reads as one' {
+        # an older runner's exit.txt, opened and not yet written: still running, not exit 0 and not an error
+        $null = New-JobFolder 'j-empty/s1' @{ 'exit.txt' = '' }
+        (Get-Status 'j-empty/s1').state | Should -Be 'running'
+        $null = New-JobFolder 'j-empty/s2' @{ 'dispatched.txt' = 'x'; 'runner.txt' = (Get-RunnerRecord (Get-Process -Id $PID)); 'exit.txt' = ' ' }
+        (Get-Status 'j-empty/s2').state | Should -Be 'running'
+        # the runner gone and the file still not a number: it ended without a code the hub can use
+        $null = New-JobFolder 'j-empty/s3' @{ 'dispatched.txt' = 'x'; 'runner.txt' = (Get-GoneRecord); 'exit.txt' = '' }
+        $s = Get-Status 'j-empty/s3'
+        $s.state | Should -Be 'exited'
+        $s.exit_code | Should -BeNullOrEmpty
+    }
+
+    It 'job-start''s runner records itself, runs the named script and writes its exit code whole' {
+        Start-DetachedStub '{"job":"j-run/s1","script":"echo-args","args":{"name":"fail","count":2,"loud":false}}'
+        $dir = Join-Path $Jobs 'j-run_s1'
+        (Get-Status 'j-run/s1').state | Should -Be 'starting'
+        $runner = Get-Content -LiteralPath (Join-Path $dir 'run.ps1') -Raw
+        # the script by its own name (not an argument's), and both records renamed into place
+        $runner | Should -Match ([regex]::Escape("-Command 'echo-args "))
+        $runner | Should -Match "Move-Item -LiteralPath '[^']*runner\.tmp' -Destination '[^']*runner\.txt' -Force"
+        $runner | Should -Match "Move-Item -LiteralPath '[^']*exit\.tmp' -Destination '[^']*exit\.txt' -Force"
+        # pwsh standing in for powershell.exe
+        & $Pwsh -NoProfile -File (Join-Path $dir 'run.ps1') | Out-Null
+        Get-Content -LiteralPath (Join-Path $dir 'runner.txt') | Should -Match '^[0-9]+ [0-9]+$'
+        $s = Get-Status 'j-run/s1'
+        $s.state | Should -Be 'exited'
+        $s.exit_code | Should -Be 7
+        Test-Path -LiteralPath (Join-Path $dir 'exit.tmp') | Should -BeFalse
+    }
+
+    It 'a runner stopped in the middle of a step ends lost' {
+        Start-DetachedStub '{"job":"j-kill/s1","script":"wait-long","args":{"secs":120}}'
+        $dir = Join-Path $Jobs 'j-kill_s1'
+        $p = Start-Process -FilePath $Pwsh -ArgumentList '-NoProfile', '-File', (Join-Path $dir 'run.ps1') -PassThru
+        try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(30)
+            while (-not (Test-Path -LiteralPath (Join-Path $dir 'runner.txt')) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+            (Get-Status 'j-kill/s1').state | Should -Be 'running'
+        } finally {
+            # as a reboot or an ended task would: the runner goes, with nothing written
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            $p.WaitForExit()
+        }
+        (Get-Status 'j-kill/s1').state | Should -Be 'lost'
     }
 }
