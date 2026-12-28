@@ -15,13 +15,15 @@ impl Peers {
             key: ("id", Value::Text(peer.id.clone())),
             set: Row::from([("revoked_at", Value::Integer(now_ms()))]),
         };
-        let change = rackhand_store::RegistryChange { updates: vec![update], ..Default::default() };
-        self.inner.db.writer().send(rackhand_store::WriteCmd::RegistryChange(change)).await?;
+        // Admission goes first: once the peer is gone from the list it must already be refused, never let in for a
+        // moment after (D230).
         if let (Some(registry), Ok(id)) =
             (self.inner.registry.lock().ok().and_then(|r| r.clone()), peer.endpoint_id.parse::<iroh::EndpointId>())
         {
             registry.revoke(id);
         }
+        let change = rackhand_store::RegistryChange { updates: vec![update], ..Default::default() };
+        self.inner.db.writer().send(rackhand_store::WriteCmd::RegistryChange(change)).await?;
         let data = serde_json::json!({ "site": peer.site, "why": why }).to_string();
         let _ = self.inner.audit.append(by, "peer.unlinked", Some(&peer.id), &data).await;
         Ok(())
