@@ -796,6 +796,15 @@ mod conn {
 mod security {
     use super::*;
 
+    /// The reports the hub has taken in so far (`rackhand_hub_ingest_reports_total`).
+    fn reports_in(hub: &Hub) -> f64 {
+        hub.metrics()
+            .lines()
+            .find_map(|l| l.strip_prefix("rackhand_hub_ingest_reports_total "))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0.0)
+    }
+
     fn events(hub: &Hub, kind: &str) -> Vec<(String, String)> {
         let c = rusqlite::Connection::open(hub.data.join("hub.db")).unwrap();
         c.busy_timeout(Duration::from_secs(10)).unwrap();
@@ -818,8 +827,8 @@ mod security {
     fn exec_from_tmp_critical_container_start_nothing() {
         let (hub, _release, c) = machine("sec-exec");
         within(Duration::from_secs(60), "the probe reporting", || hub.metrics().contains("machine=\"web1\""));
-        // let the first looks learn what is there
-        std::thread::sleep(Duration::from_secs(20));
+        // the first looks have learned what is there once a second report is in, not after a guessed 20 s (D228)
+        within(Duration::from_secs(120), "a second report", || reports_in(&hub) >= 2.0);
         ok(&c.root("cp /bin/sleep /tmp/evil && systemd-run --unit=evil /tmp/evil 600"));
         within(Duration::from_secs(120), "proc.exec_from_tmp critical", || {
             events(&hub, "proc.exec_from_tmp").iter().any(|e| e.0 == "critical" && e.1.contains("/tmp/evil"))
@@ -834,7 +843,8 @@ mod security {
     fn authorized_keys_added_outside_job_critical_new_ip_login_warning() {
         let (hub, _release, c) = machine("sec-keys");
         within(Duration::from_secs(60), "the probe reporting", || hub.metrics().contains("machine=\"web1\""));
-        std::thread::sleep(Duration::from_secs(20));
+        // the first looks have learned what is there once a second report is in (D228)
+        within(Duration::from_secs(120), "a second report", || reports_in(&hub) >= 2.0);
         // a key added to a person's file, outside any job
         ok(&c.root("echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPLANTEDKEYPLANTEDKEYPLANTEDKEYPLANTED u1@evil' > /home/u1/.ssh/authorized_keys"));
         within(Duration::from_secs(120), "auth.keys_changed critical", || {

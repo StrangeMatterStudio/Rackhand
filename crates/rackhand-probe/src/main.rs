@@ -190,9 +190,14 @@ fn security(args: &[String]) -> ExitCode {
         let mut pending = rackhand_probe::security::Pending::default();
         let end = std::time::Instant::now() + Duration::from_secs(seconds);
         let (mut records, mut events) = (Vec::new(), Vec::new());
+        let mut first = true;
         loop {
             let (seen, found) = sampler.tick(&host, Some(&helper), now_ms()).await;
             pending.add(seen, found);
+            if std::mem::take(&mut first) {
+                // what was there at this look is the baseline; anything after it is new (a test waits for this line)
+                eprintln!("rackhand-probe security: first look done");
+            }
             let (r, e) = pending.take(now_ms(), rackhand_probe::security::aggregate::MAX_TUPLES);
             records.extend(r);
             events.extend(e);

@@ -55,21 +55,10 @@ cmd = ["/usr/bin/true"]
     #[tokio::test(flavor = "multi_thread")]
     async fn change_pushed_within_60s_and_planted_secret_blocks() {
         let (db, vault) = store("push");
-        let server = Container::start("gitd");
-        let (ip, _) = server.ip_and_gateway();
-        let (private, public) = generate_ed25519("rackhand-mirror").unwrap();
-        let pem = private.to_openssh(russh::keys::ssh_key::LineEnding::LF).unwrap();
-        vault.put(DEPLOY_KEY, &Secret::from(pem.as_str())).await.unwrap();
-        let line = public.to_openssh().unwrap();
-        let w = server.exec(
-            None,
-            &["sh", "-c", "cat > /home/git/.ssh/authorized_keys && chown git:git /home/git/.ssh/authorized_keys"],
-            Some(line.as_bytes()),
-        );
-        assert!(w.status.success());
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // `server_for` waits for sshd's port, not a fixed second (D228)
+        let (server, url) = server_for(&vault).await;
         let (lib, changes) = Library::new(db.clone(), Audit::new(db.writer()));
-        let mut alerts = mirror(&db, &vault, format!("ssh://git@{ip}/srv/git/rackhand.git"), "push").spawn(changes);
+        let mut alerts = mirror(&db, &vault, url, "push").spawn(changes);
 
         let saved_at = std::time::Instant::now();
         lib.save(Kind::Runbook, "compose-restart", RUNBOOK, "admin", now_ms()).await.unwrap();

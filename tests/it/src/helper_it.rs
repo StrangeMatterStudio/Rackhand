@@ -32,9 +32,10 @@ fn journal(c: &Container) -> String {
     String::from_utf8_lossy(&c.root("journalctl -u rackhand-probe-helper --no-pager | tail -20").stdout).into_owned()
 }
 
-/// One request line to the helper as `user`; the answer line (empty when there is none).
+/// One request line to the helper as `user`; the answer line (empty when there is none). socat waits up to 30 s for the
+/// answer after the request and leaves as soon as the helper closes, so a slow machine doesn't read as no answer (D228).
 pub(crate) fn ask(c: &Container, user: &str, request: &str) -> String {
-    let script = format!("echo '{request}' | socat -t 3 - UNIX-CONNECT:/run/rackhand-helper/helper.sock");
+    let script = format!("echo '{request}' | socat -t 30 - UNIX-CONNECT:/run/rackhand-helper/helper.sock");
     let out = c.exec(Some(user), &["sh", "-c", &script], None);
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }

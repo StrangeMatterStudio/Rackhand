@@ -179,9 +179,11 @@ mod probe {
         until("an hourly retry", || clock.sleeps.lock().unwrap().contains(&Duration::from_secs(3_600))).await;
         let s = env.state("unsupported");
         assert_eq!((s["state"].as_str(), s["retry_in_ms"].as_u64()), (Some("disconnected"), Some(3_600_000)), "{s}");
-        // the hour passes (fast): collection went on into the buffer, and the probe tries again
+        // the hour passes (fast): collection went on into the buffer, and the probe tries again. Growth is the point,
+        // not a count: how many fast-clock reports fit in real time is the machine's speed (D228).
+        let at_retry = s["buffered"].as_u64().unwrap_or(0);
         until("the reports collected during the hour", || {
-            env.state("unsupported")["buffered"].as_u64().unwrap_or(0) >= 100
+            env.state("unsupported")["buffered"].as_u64().unwrap_or(0) > at_retry
         })
         .await;
         // the state file says so before the probe has reconnected, so the next refusal is waited for too

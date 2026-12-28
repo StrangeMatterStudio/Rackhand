@@ -43,7 +43,12 @@ fn connection_open_across_poll_attributed_to_container() {
     assert!(!ip.is_empty(), "the container has an address");
     // a listener on the machine, and a client of it in each container's cgroup, holding the connection open
     c.root("systemd-run --unit=target socat TCP-LISTEN:7777,reuseaddr,fork SYSTEM:'sleep 600'");
-    std::thread::sleep(Duration::from_secs(1));
+    // the clients connect once the listener listens, not after a fixed second (D228); 1E61 is 7777, 0A is LISTEN
+    let started = Instant::now();
+    while !c.root("awk '$2 ~ /:1E61$/ && $4 == \"0A\"' /proc/net/tcp /proc/net/tcp6 | grep -q .").status.success() {
+        assert!(started.elapsed() < Duration::from_secs(30), "socat never listened on 7777");
+        std::thread::sleep(Duration::from_millis(200));
+    }
     for (id, _) in [(WEB, "web"), (DB, "db")] {
         c.root(&format!("systemd-run --unit=docker-{id} sh -c 'sleep 600 | socat - TCP:{ip}:7777'"));
     }
@@ -92,8 +97,25 @@ fn exec_from_tmp_and_new_port_reported() {
     // a port that starts after a first look is new
     let c2 = &c;
     let background = std::thread::scope(|s| {
-        let look = s.spawn(|| sample(c2, 8));
-        std::thread::sleep(Duration::from_secs(3));
+        let look = s.spawn(|| {
+            let out = c2.exec(
+                Some("rackhand-probe"),
+                &[
+                    "sh",
+                    "-c",
+                    "/usr/local/lib/rackhand/rackhand-probe security --seconds 8 --every-ms 1000 2>/tmp/look.err",
+                ],
+                None,
+            );
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            serde_json::from_str::<serde_json::Value>(&text).unwrap_or_else(|e| panic!("{e}: {text}"))
+        });
+        // open the port once the first look has learned what listens, not after a guessed 3 s (D228)
+        let started = Instant::now();
+        while !c2.root("grep -q 'first look done' /tmp/look.err").status.success() {
+            assert!(started.elapsed() < Duration::from_secs(8), "the sampler's first look didn't finish");
+            std::thread::sleep(Duration::from_millis(100));
+        }
         c2.root("systemd-run --unit=later socat TCP-LISTEN:5555,reuseaddr,fork /dev/null");
         look.join().unwrap()
     });

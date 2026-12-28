@@ -580,7 +580,12 @@ timeout = "{timeout}"
             let a = lab.actions.clone();
             async move { a.run(start("slow", ("n", "8"))).await }
         });
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // the runbook holds the machine once its step runs; wait for that, not a fixed second (D228)
+        let started = Instant::now();
+        while !lab.machine.root("pgrep -f '[s]low-echo 8'").status.success() {
+            assert!(started.elapsed() < Duration::from_secs(60), "the runbook's step did not start within 60 s");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
         // An assistant exec on the same machine waits for the lock, then fails machine_busy.
         let assistant = lab.actions.open_assistant_job("service-down", "user:admin", None).await.unwrap();
         let waited = Instant::now();

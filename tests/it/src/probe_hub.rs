@@ -560,9 +560,19 @@ fn outage_backfills_and_live_stays_fresh() {
     std::thread::sleep(Duration::from_secs(600));
     let state = machine.root("cat /run/rackhand-probe/probe.state; du -sb /var/lib/rackhand-probe/buffer");
     eprintln!("before the restart: {}", String::from_utf8_lossy(&state.stdout));
+    // what the outage left to fill: every report up to the probe's newest, whatever the interval came to (D228). The
+    // hub held up to `held` at its stop and the probe buffered `buffered` since; at least that much must come back
+    // as one range from 1.
+    let held = hub.received().last().map_or(0, |r| r.1);
+    let probe_state: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&state.stdout).lines().next().unwrap_or_default())
+            .unwrap_or_default();
+    let buffered = probe_state["buffered"].as_u64().unwrap_or(0);
+    assert!(buffered > 0, "the probe buffered reports during the outage: {probe_state}");
+    let newest = held + buffered;
     hub.start();
     let restarted = Instant::now();
-    // the outage's 120 reports come back while live ones keep arriving
+    // the outage's reports come back while live ones keep arriving
     let mut stale = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(900);
     let took = within(Duration::from_secs(905), "the outage filled", || {
@@ -589,7 +599,7 @@ hub: {}",
             }
         }
         let r = hub.received();
-        r.len() == 1 && r[0].0 == 1 && r[0].1 >= 130
+        r.len() == 1 && r[0].0 == 1 && r[0].1 >= newest
     });
     eprintln!("outage filled {took:?} after the restart; received {:?}", hub.received());
     assert!(stale.is_empty(), "live reports stayed under 30 s old during the replay: {stale:?}");
@@ -646,9 +656,16 @@ fn buffer_limit_drops_oldest_with_gap_event() {
     });
     let data: serde_json::Value = serde_json::from_str(&gaps[0].1).unwrap();
     let (from, to) = (data["from_seq"].as_u64().unwrap(), data["to_seq"].as_u64().unwrap());
-    assert!(
-        from > before.saturating_sub(5) && to >= from,
-        "the range names the dropped reports: {data} (before {before})"
+    // the hub is told exactly the reports the probe says it dropped first, not a range near them (D228)
+    let logged =
+        machine.root("journalctl -u rackhand-probe --no-pager -o cat | grep 'the buffer dropped unsent reports'");
+    let first = String::from_utf8_lossy(&logged.stdout).lines().next().unwrap_or_default().to_string();
+    let fields: serde_json::Value = serde_json::from_str(&first).unwrap_or_default();
+    let dropped = (fields["fields"]["from_seq"].as_u64(), fields["fields"]["to_seq"].as_u64());
+    assert_eq!(
+        (Some(from), Some(to)),
+        dropped,
+        "the gap names the reports the probe dropped: {data}; the probe logged {first} (before {before})"
     );
     // the hub never holds a seq inside the dropped range
     for (a, b) in hub.received() {
@@ -684,8 +701,9 @@ fn stopped_probe_opens_silent_warning_at_60s() {
         .db()
         .query_row("SELECT max(opened_at) FROM incidents WHERE kind = 'machine.silent'", [], |r| r.get(0))
         .unwrap();
+    // "not before 60 s" is the rule; how soon after depends on when the 15 s evaluation runs, which the wait above
+    // already bounds, so there is no upper check here (D228)
     assert!(opened - last_report >= 59_000, "not before 60 s without a report: {} ms", opened - last_report);
-    assert!(opened - last_report <= 80_000, "and within the 15 s evaluation after: {} ms", opened - last_report);
     machine.root("systemctl start rackhand-probe");
     within(Duration::from_secs(60), "the first report resolves it", || !silent());
     // a machine whose policy expects it offline gets one info event instead
@@ -694,9 +712,12 @@ fn stopped_probe_opens_silent_warning_at_60s() {
     db.execute("UPDATE machines SET policy_id = 'sleepy' WHERE id = ?1", [MACHINE]).unwrap();
     let info_before = hub.events("machine.silent").len();
     machine.root("systemctl stop rackhand-probe");
-    std::thread::sleep(Duration::from_secs(90));
+    // wait for the info event rather than a fixed 90 s (D228)
+    within(Duration::from_secs(120), "an info machine.silent event", || {
+        hub.events("machine.silent").len() > info_before
+    });
     let events = hub.events("machine.silent");
-    assert!(events.len() > info_before && events.last().unwrap().0 == "info", "an info event: {events:?}");
+    assert_eq!(events.last().unwrap().0, "info", "an info event: {events:?}");
     assert!(!silent(), "and no warning");
 }
 
