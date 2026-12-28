@@ -402,14 +402,26 @@ impl Daemon {
         if let Err(e) = self.link.queue(&report, self.opts.clock.now_ms()) {
             tracing::warn!(error = ?e, "buffering a report");
         }
-        let dropped = self.link.buffer.take_dropped();
-        self.held_drops.extend(dropped);
+        self.hold_drops();
+    }
+
+    /// Holds the ranges the buffer deleted unsent since the last look, for `DataDropped`, and logs each: a report lost
+    /// to the buffer's cap or age is worth a line in the probe's own log, not only an event on the hub (D227).
+    fn hold_drops(&mut self) {
+        for d in self.link.buffer.take_dropped() {
+            tracing::warn!(
+                epoch = d.epoch,
+                from_seq = d.from_seq,
+                to_seq = d.to_seq,
+                "the buffer dropped unsent reports"
+            );
+            self.held_drops.push(d);
+        }
     }
 
     /// Tells the hub about reports deleted unsent; a range stays held until the hub has it.
     async fn send_drops(&mut self, s: &mut Session) -> Result<(), Stop> {
-        let dropped = self.link.buffer.take_dropped();
-        self.held_drops.extend(dropped);
+        self.hold_drops();
         while let Some(d) = self.held_drops.first().copied() {
             s.data_dropped(d.epoch, d.from_seq, d.to_seq).await?;
             self.held_drops.remove(0);

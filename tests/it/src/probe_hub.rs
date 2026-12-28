@@ -597,37 +597,13 @@ hub: {}",
     assert!(opened.is_empty(), "replayed samples opened no threshold incident: {opened:?}");
 }
 
-/// Whether the cap has dropped a report the hub never had: with the hub stopped, the report after the last one it
-/// received was never acknowledged, so only the cap deletes it. `oldest` is the sequence number of the oldest report
-/// still on disk; an acknowledged report can stay there until its whole segment is acknowledged, which only delays this.
-fn cap_dropped(oldest: Option<u64>, last_received: u64) -> bool {
-    oldest.is_some_and(|seq| seq > last_received + 1)
-}
-
-#[test]
-fn only_a_report_the_hub_never_had_going_shows_a_drop() {
-    // run 51519484790: a segment that went had only reports the hub acknowledged at its stop
-    assert!(!cap_dropped(Some(5), 4), "report 5, never received, is still there");
-    assert!(!cap_dropped(Some(3), 4), "an acknowledged report is still there");
-    assert!(cap_dropped(Some(6), 4), "report 5 is gone");
-    assert!(!cap_dropped(None, 4), "nothing on disk is no evidence");
-}
-
 #[test]
 fn buffer_limit_drops_oldest_with_gap_event() {
     let key = [44u8; 32];
     let mut hub = hub_with("buffer", &key, "[probe]\ninterval_s = 5\nbuffer_max_mb = 1\n");
     let machine = probe_machine(&hub, &key, &[]);
     within(Duration::from_secs(60), "live reports", || hub.received().last().is_some_and(|r| r.1 >= 2));
-    // 1500 failed units with long names make each report about 70 KB, so a segment of the 1 MB buffer holds three
-    // a record starts with its length (4 bytes), epoch (8) and sequence number (8), big-endian
-    let oldest_seq = || {
-        let out = machine.root(
-            "f=$(ls /var/lib/rackhand-probe/buffer/seg-* 2>/dev/null | sort | head -1); \
-             [ -n \"$f\" ] && od -An -tu8 -j12 -N8 --endian=big \"$f\"",
-        );
-        String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok()
-    };
+    // 1500 failed units with long names make each report about 70 KB, so the 1 MB buffer fills in a few minutes
     let units = "for i in $(seq -w 1 1500); do printf '[Service]\nType=oneshot\nExecStart=/bin/false\n'         > /etc/systemd/system/rackhand-test-filler-unit-$i.service; done; systemctl daemon-reload;         systemctl start $(seq -f 'rackhand-test-filler-unit-%04g' 1 1500); true";
     machine.root(units);
     let received_before = hub.received();
@@ -635,15 +611,17 @@ fn buffer_limit_drops_oldest_with_gap_event() {
     hub.stop();
     // read again from the stopped hub's database: it may have taken reports while it stopped
     let received_at_stop = hub.received();
-    let last_received = received_at_stop.last().map_or(0, |r| r.1);
-    // Reports come slower than every 5 s on a busy machine (each lists the 1500 units), so wait for the cap's first
-    // drop rather than for a fixed time.
-    within(Duration::from_secs(360), &format!("the cap dropped report {}", last_received + 1), || {
+    // Wait for the probe itself to say its cap dropped unsent reports (D227). What is left on disk, or which seqs the
+    // hub's database shows, is no evidence of that: a segment whose reports were all acknowledged goes too, and in run
+    // 52166444368 one did, so the buffer read 754 KiB with no cap drop at all. Reports come slower than every 5 s on a
+    // busy machine (each lists the 1500 units), so this waits for the drop, not for a fixed time.
+    within(Duration::from_secs(360), "the probe's cap dropped unsent reports", || {
         std::thread::sleep(Duration::from_secs(5));
-        cap_dropped(oldest_seq(), last_received)
+        let log = machine.root("journalctl -u rackhand-probe --no-pager | grep -c 'the buffer dropped unsent reports'");
+        String::from_utf8_lossy(&log.stdout).trim().parse::<u64>().unwrap_or(0) > 0
     });
     let buffer = machine.root(
-        "du -sb /var/lib/rackhand-probe/buffer | cut -f1; ls -l --time-style=+%T /var/lib/rackhand-probe/buffer; \
+        "cat /var/lib/rackhand-probe/buffer/seg-* | wc -c; ls -l --time-style=+%T /var/lib/rackhand-probe/buffer; \
          cat /run/rackhand-probe/probe.state; echo; \
          echo \"failed filler units: $(systemctl list-units --state=failed --no-legend 'rackhand-test-filler-unit-*' | wc -l)\"; \
          journalctl -u rackhand-probe --no-pager | tail -5; \
@@ -652,10 +630,10 @@ fn buffer_limit_drops_oldest_with_gap_event() {
     );
     let out = String::from_utf8_lossy(&buffer.stdout);
     let bytes: u64 = out.lines().next().unwrap_or_default().trim().parse().unwrap_or(0);
-    // the cap drops whole segments (a quarter of it each), so a full buffer holds between three quarters and all of it
+    // the cap holds: whatever the buffer drops, its segments never hold more than 1 MiB
     assert!(
-        (768 * 1024..=1024 * 1024).contains(&bytes),
-        "the buffer filled to its cap: {bytes} bytes; reports before the stop: {before}\n\
+        bytes <= 1024 * 1024,
+        "the buffer kept to its cap: {bytes} bytes; reports before the stop: {before}\n\
          received before the stop {received_before:?}, after it {received_at_stop:?}\n{out}\n\
          hub log:\n{}",
         hub.log().lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
