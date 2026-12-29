@@ -529,6 +529,33 @@ timeout = "{timeout}"
         assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), "0");
     }
 
+    /// A detached step whose runner never starts fails in a bounded time and says why, and the machine is free again
+    /// (D233). The stand-in for `systemd-run` starts nothing and leaves the step as a reboot would.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn detached_step_whose_runner_never_starts_fails() {
+        let lab = lab("never-started", "60s", Duration::from_secs(5)).await;
+        sh(
+            &lab.machine,
+            "printf '#!/bin/sh\\nfor q in /var/lib/rackhand-run/jobs/*/*/queued; do echo 999999999999 > $q; done\\n' > /usr/bin/systemd-run",
+        );
+        let started = std::time::Instant::now();
+        let result = lab.actions.run(start("slow", ("n", "1"))).await.unwrap();
+        assert_eq!(
+            (result.outcome, result.reason.as_deref()),
+            (JobOutcome::Failed, Some("runner_never_started")),
+            "{}",
+            post_mortem(&lab.machine)
+        );
+        assert!(started.elapsed() < Duration::from_secs(60), "not at the step's timeout: {:?}", started.elapsed());
+        let s = step(&lab.db, &result.job_id);
+        assert_eq!((s.state.as_str(), s.exit_code), ("failed", None));
+        assert!(String::from_utf8_lossy(&s.stdout).contains("never ran"), "{}", String::from_utf8_lossy(&s.stdout));
+        let left = lab.machine.root("ls /var/lib/rackhand-run/jobs/ 2>/dev/null | wc -l");
+        assert_eq!(String::from_utf8_lossy(&left.stdout).trim(), "0", "cleaned up");
+        let next = lab.actions.run(start("plain", ("mode", "flood"))).await.unwrap();
+        assert_ne!(next.reason.as_deref(), Some("machine_busy"), "the machine is free");
+    }
+
     /// What the machine says about its detached jobs, for a failure's message: the job files (the start path returns
     /// before they are cleaned up), each `exit`, whether the command still runs, and the journal's end.
     fn post_mortem(machine: &Container) -> String {

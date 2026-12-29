@@ -81,6 +81,8 @@ pub(crate) fn outcome(status: &Status) -> Option<(StepOutcome, Option<i64>)> {
         }),
         "stopped" => Some((StepOutcome::Failed("stopped".into()), status.exit_code)),
         "lost" => Some((StepOutcome::Failed("lost".into()), None)),
+        // The machine waited for the step's runner and gave it up: nothing ran, and nothing will (D233). Its output says so.
+        "not_started" => Some((StepOutcome::Failed("runner_never_started".into()), None)),
         _ => Some((StepOutcome::Failed("unknown".into()), None)),
     }
 }
@@ -97,3 +99,22 @@ pub(crate) fn result(command: String, collected: Collected, end: (StepOutcome, O
 
 /// The interval between polls (5 s in the design; shorter in tests).
 pub const POLL: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+mod tests {
+    use super::{Status, outcome};
+    use crate::actions::runner::StepOutcome;
+
+    /// What a machine's answer ends the step with, if anything.
+    fn ends(json: &str) -> Option<StepOutcome> {
+        outcome(&serde_json::from_str::<Status>(json).unwrap()).map(|end| end.0)
+    }
+
+    #[test]
+    fn a_step_whose_runner_never_started_fails_and_says_why() {
+        let waiting = r#"{"state":"starting","exit_code":null,"output":"","next_offset":0}"#;
+        assert_eq!(ends(waiting), None, "a slow start is waited for");
+        let given_up = r#"{"state":"not_started","exit_code":null,"output":"the command never ran\n","next_offset":0}"#;
+        assert_eq!(ends(given_up), Some(StepOutcome::Failed("runner_never_started".into())));
+    }
+}
