@@ -9,8 +9,8 @@ its pattern as a whole; a string starting with `-` is refused, as on Linux (E51)
 
 Built-ins, taking JSON too: `job-start`, `job-status` and `job-clean` run a script as a scheduled task of its own, so that a
 dropped connection doesn't stop it (detached steps), and report on it the way the Linux wrapper does: `starting` until the
-task's runner has recorded itself, `running` while that process lives, `exited` with the code it wrote, and `lost` when it
-went away without writing one (a reboot, the task ended, a crash; D231).
+task's runner has recorded itself, `running` while that process lives, `exited` with the code it wrote, `lost` when it went
+away without writing one (a reboot, the task ended, a crash; D231), and `not_started` when no runner came in time (D233).
 
 Dot-sourced (`. dispatch.ps1`), it only defines its functions, for the tests.
 #>
@@ -108,6 +108,15 @@ function Invoke-Call($Call) {
 
 # ---- detached jobs ---------------------------------------------------------------------------------------------------------
 
+# How long a job waits for its runner, in seconds, before `job-status` gives it up, as on Linux (D233). Far longer than a busy
+# machine takes to start one; giving up is safe in any case, since a runner that comes later runs nothing.
+$StartLimit = 120
+
+# Seconds since the machine started. Not the time of day, which may be set while a job waits.
+function Get-UptimeSeconds { return [long][Math]::Floor([Diagnostics.Stopwatch]::GetTimestamp() / [Diagnostics.Stopwatch]::Frequency) }
+
+function Get-TaskName([string]$Job) { return 'Rackhand-' + ($Job -replace '/', '_') }
+
 function Get-JobDirectory([string]$Job) {
     if ($Job -notmatch '^[A-Za-z0-9-]{1,64}/[A-Za-z0-9-]{1,64}$') { Stop-Dispatch 2 'not a job reference' }
     return Join-Path $JobsDir ($Job -replace '/', '_')
@@ -131,18 +140,25 @@ function Start-Job-Detached([string]$Json) {
     $file = { param($Name) Quote-Single (Join-Path $dir $Name) }
     # The runner first records which process it is (its pid and start time, as UTC ticks), so that `job-status` can tell
     # it still runs; then the step; then its exit code. Both records are written whole and renamed into place, so a poll
-    # never reads half of one (D231). This runs in Windows PowerShell 5.1 as SYSTEM.
+    # never reads half of one (D231). Its own record never replaces another: when there is one already, the job was given up
+    # (D233) or has run, and it runs nothing. The move is tried again for a while, in case something else (a virus scanner)
+    # holds the new file. This runs in Windows PowerShell 5.1 as SYSTEM.
     $runner = @(
         "Set-Content -LiteralPath $(& $file 'runner.tmp') -Value (`"`$PID `" + (Get-Process -Id `$PID).StartTime.ToUniversalTime().Ticks)"
-        "Move-Item -LiteralPath $(& $file 'runner.tmp') -Destination $(& $file 'runner.txt') -Force"
+        "`$claimed = `$false"
+        "for (`$i = 0; -not `$claimed -and `$i -lt 25 -and -not (Test-Path -LiteralPath $(& $file 'runner.txt')); `$i++) {"
+        "    try { [IO.File]::Move($(& $file 'runner.tmp'), $(& $file 'runner.txt')); `$claimed = `$true } catch { Start-Sleep -Milliseconds 200 }"
+        "}"
+        "if (-not `$claimed) { exit 1 }"
         "& $(Quote-Single $PSCommandPath) -Root $(Quote-Single $Root) -JobsDir $(Quote-Single $JobsDir) -Command $(Quote-Single $line) *> $(& $file 'out.txt')"
         "Set-Content -LiteralPath $(& $file 'exit.tmp') -Value `$LASTEXITCODE"
         "Move-Item -LiteralPath $(& $file 'exit.tmp') -Destination $(& $file 'exit.txt') -Force"
     ) -join "`r`n"
     Set-Content -LiteralPath (Join-Path $dir 'run.ps1') -Value $runner
-    # Says this job's runner records itself: until it has, the step is `starting`, not one from an older dispatcher.
-    Set-Content -LiteralPath (Join-Path $dir 'dispatched.txt') -Value ([DateTime]::UtcNow.ToString('o'))
-    $name = 'Rackhand-' + ([string]$body.job -replace '/', '_')
+    # Says this job's runner records itself, and since when it is waited for: until it has, the step is `starting`, not one
+    # from an older dispatcher.
+    Set-Content -LiteralPath (Join-Path $dir 'dispatched.txt') -Value (Get-UptimeSeconds)
+    $name = Get-TaskName ([string]$body.job)
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + (Join-Path $dir 'run.ps1') + '"')
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -RunLevel Highest
     Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -Force | Out-Null
@@ -189,6 +205,41 @@ function Read-JobExit([string]$Dir) {
     return @{ Code = $null; Partial = $true }
 }
 
+# The state of a job whose runner hasn't recorded itself: `starting` for $StartLimit after `job-start`, then `not_started`,
+# recorded in the runner's place so that a runner that comes after all runs nothing (D233).
+function Get-AwaitedState([string]$Dir) {
+    $stamp = Join-Path $Dir 'dispatched.txt'
+    $since = Read-JobFile $stamp
+    if ($null -eq $since) { return 'starting' }
+    $now = Get-UptimeSeconds
+    $at = [long]0
+    if (-not [long]::TryParse($since.Trim(), [ref]$at)) {
+        # an older dispatcher's time of day: the wait counts from this poll
+        try { [IO.File]::WriteAllText($stamp, [string]$now) } catch { }
+        return 'starting'
+    }
+    # Up for less long than at the start: the machine has restarted, and the task to come went with it.
+    if ($now -ge $at -and $now - $at -lt $StartLimit) { return 'starting' }
+    $record = Join-Path $Dir 'runner.txt'
+    $own = Join-Path $Dir "given-up-$PID.tmp"
+    try {
+        [IO.File]::WriteAllText($own, 'none')
+        [IO.File]::Move($own, $record)
+    } catch {
+        Remove-Item -LiteralPath $own -Force -ErrorAction SilentlyContinue
+        # The runner was first: the next poll judges it. Otherwise a disk that can't take this can't take its record either.
+        if (Test-Path -LiteralPath $record) { return 'starting' }
+    }
+    return 'not_started'
+}
+
+# Why a job never started, for its output, with what the Task Scheduler says of the task.
+function Get-NotStartedReason([string]$Job) {
+    $said = ''
+    try { $said = ' (the task''s last result: 0x{0:X8})' -f (Get-ScheduledTaskInfo -TaskName (Get-TaskName $Job)).LastTaskResult } catch { }
+    return "rackhand dispatch: the step's runner didn't start within $StartLimit s, or the machine restarted first; the script never ran$said`n"
+}
+
 # A started job's state and exit code (D231), the way the Linux wrapper judges it by its supervisor (D229).
 function Get-JobState([string]$Dir) {
     $exit = Read-JobExit $Dir
@@ -197,9 +248,10 @@ function Get-JobState([string]$Dir) {
     if ($null -eq $record) {
         # Not recorded yet: this dispatcher's runner hasn't started, or the job is an older dispatcher's, which has no
         # record and is running until its exit code is there.
-        if (Test-Path -LiteralPath (Join-Path $Dir 'dispatched.txt')) { return @{ State = 'starting'; Exit = $null } }
+        if (Test-Path -LiteralPath (Join-Path $Dir 'dispatched.txt')) { return @{ State = (Get-AwaitedState $Dir); Exit = $null } }
         return @{ State = 'running'; Exit = $null }
     }
+    if ($record.Trim() -eq 'none') { return @{ State = 'not_started'; Exit = $null } }
     if (Test-Runner $record) { return @{ State = 'running'; Exit = $null } }
     # Gone: it may have written the exit code since the first look, or went away without (rebooted, ended, crashed).
     $exit = Read-JobExit $Dir
@@ -216,7 +268,9 @@ function Get-JobStatus([string]$Json) {
         $outFile = Join-Path $dir 'out.txt'
         $judged = Get-JobState $dir
         $state = $judged.State; $exit = $judged.Exit
-        if (Test-Path -LiteralPath $outFile) {
+        if ($state -eq 'not_started') {
+            $text = Get-NotStartedReason ([string]$body.job)
+        } elseif (Test-Path -LiteralPath $outFile) {
             $bytes = [IO.File]::ReadAllBytes($outFile)
             if ($offset -lt $bytes.Length) {
                 $take = [Math]::Min(65536, $bytes.Length - $offset)
@@ -232,7 +286,7 @@ function Get-JobStatus([string]$Json) {
 function Remove-Job-Detached([string]$Json) {
     $body = Read-JobJson $Json
     $dir = Get-JobDirectory ([string]$body.job)
-    $name = 'Rackhand-' + ([string]$body.job -replace '/', '_')
+    $name = Get-TaskName ([string]$body.job)
     Unregister-ScheduledTask -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
     exit 0

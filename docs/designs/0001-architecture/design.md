@@ -741,8 +741,11 @@ incident titles and timeline entries), as `{"untrusted_output": <value>}`. Error
   output, and `run job-clean` removes the files once the result is recorded. The command doesn't depend on the SSH
   session, so a hub restart, a dropped tunnel or a network break doesn't stop it; the hub picks the step up again by
   polling. A detached step that passes its timeout isn't killed: the job ends `timed_out`, an incident opens, and the
-  machine stays locked until the unit exits and its result is recorded. A person can stop it from the job page
-  (`run job-stop`, an approval at normal risk). The package steps of the built-in patch runbooks are detached, so a
+  machine stays locked until the unit exits and its result is recorded. A step whose unit hasn't started 2 minutes
+  after `job-start`, or by the machine's next start, is given up: it fails `runner_never_started`, its output says so,
+  and a unit that starts later runs nothing (D233). A person can stop it from the job page
+  (`run job-stop`, an approval at normal risk), which signals only the process the step started: its pid, start time and
+  boot must all match (D232). The package steps of the built-in patch runbooks are detached, so a
   package manager is never cut off in the middle of a transaction. These subcommands are built into the wrapper; apart
   from the template-matched command given to `job-start`, they take only a job and step id that the hub generated.
 - **Alpine.** The installer adds `sudo` and `bash` with apk.
@@ -2423,3 +2426,4 @@ None.
 | 2026-12-08 | 7.7.2 and 7.8.1 (D210): `hub.toml` names a provided dashboard certificate (`tls_cert`, `tls_key`) and the address people use (`public_url`); passkeys are offered for that host when it is a name and the certificate is trusted, provided or served by a reverse proxy in `trusted_proxies`; the self-signed certificate follows `names`; ACME with a DNS challenge waits, owner to confirm | Implementation (task board: passkeys and the dashboard certificate) | Implementation run |
 | 2026-12-14 | 7.6.6 (D212): `port.new_listener` for a UDP socket owned by a known time or network client, matched on its full executable path, is recorded at info instead of warning; every event is still kept, and anything else that listens stays a warning | Final validation: `systemd-timesyncd` raised a warning after a network cut (TOOLS-590) | Owen |
 | 2026-12-14 | 5.2, 7.3.6, 7.3.11 (D213): the CLI reports its version on the MCP auth line, `TunnelOpen` and `XferOffer` (field `version`), so the hub applies the probe and operator rule to it and closes a refused one with `0x12`, newer as well as older (D194); operators send their version on the MCP auth line too; peers stay exempt on transfer; relays still report none, as they never dial a Rackhand ALPN; closes D193 | Final validation (TOOLS-586) | Owen |
+| 2026-12-29 | 7.3.7 (D232, D233): `job-stop` signals only the process recorded for the step, by its pid, start time and boot; a detached step whose unit never starts is given up 2 minutes after `job-start` (or at once after a reboot) and fails `runner_never_started`, on Linux and Windows; the 2 minutes, owner to confirm | Implementation (task board: TOOLS-998, TOOLS-997) | Implementation run |

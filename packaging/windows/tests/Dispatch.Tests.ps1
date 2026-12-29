@@ -200,6 +200,59 @@ Describe 'Dispatch.Tests' {
         $s.exit_code | Should -BeNullOrEmpty
     }
 
+    It 'a runner is waited for, for a bounded time, and one that comes later runs nothing' {
+        Start-DetachedStub '{"job":"j-never/s1","script":"echo-args","args":{"name":"late","count":1,"loud":false}}'
+        $dir = Join-Path $Jobs 'j-never_s1'
+        [IO.File]::WriteAllText((Join-Path $dir 'dispatched.txt'), '1000')
+        . $Dispatch -Root $Root -JobsDir $Jobs
+        foreach ($now in 1000, 1005, (1000 + $StartLimit - 1)) {
+            Mock Get-UptimeSeconds { [long]$now }.GetNewClosure()
+            (Get-JobState $dir).State | Should -Be 'starting' -Because "uptime $now"
+        }
+        Mock Get-UptimeSeconds { [long](1000 + $StartLimit) }
+        (Get-JobState $dir).State | Should -Be 'not_started'
+        # the runner comes after all: the step was given up, so it runs nothing
+        $before = Mark-Count
+        & $Pwsh -NoProfile -File (Join-Path $dir 'run.ps1') | Out-Null
+        Mark-Count | Should -Be $before
+        (Get-JobState $dir).State | Should -Be 'not_started'
+    }
+
+    It 'a job whose machine restarted before its runner started says it never ran' {
+        # up for less long than when the job was dispatched
+        $null = New-JobFolder 'j-restarted/s1' @{ 'dispatched.txt' = '999999999999' }
+        $s = Get-Status 'j-restarted/s1'
+        $s.state | Should -Be 'not_started'
+        $s.exit_code | Should -BeNullOrEmpty
+        $s.output | Should -Match 'never ran'
+        (Get-Status 'j-restarted/s1').state | Should -Be 'not_started'
+    }
+
+    It 'a runner that starts late, on a busy machine, still runs its step' {
+        Start-DetachedStub '{"job":"j-slow/s1","script":"echo-args","args":{"name":"fail","count":1,"loud":false}}'
+        $dir = Join-Path $Jobs 'j-slow_s1'
+        [IO.File]::WriteAllText((Join-Path $dir 'dispatched.txt'), '1000')
+        . $Dispatch -Root $Root -JobsDir $Jobs
+        Mock Get-UptimeSeconds { [long](1000 + $StartLimit - 1) }
+        (Get-JobState $dir).State | Should -Be 'starting'
+        & $Pwsh -NoProfile -File (Join-Path $dir 'run.ps1') | Out-Null
+        # judged by its runner from here on, whatever the time
+        Mock Get-UptimeSeconds { [long](1000 + 10 * $StartLimit) }
+        $s = Get-JobState $dir
+        $s.State | Should -Be 'exited'
+        $s.Exit | Should -Be 7
+    }
+
+    It 'a runner that records itself while the job is given up keeps it' {
+        $dir = New-JobFolder 'j-first/s1' @{ 'dispatched.txt' = '1000' }
+        $record = Get-RunnerRecord (Get-Process -Id $PID)
+        . $Dispatch -Root $Root -JobsDir $Jobs
+        # between the look at runner.txt and the giving up, the runner records itself
+        Mock Get-UptimeSeconds { [IO.File]::WriteAllText((Join-Path $dir 'runner.txt'), $record); [long]5000 }.GetNewClosure()
+        (Get-JobState $dir).State | Should -Be 'starting'
+        (Get-JobState $dir).State | Should -Be 'running'
+    }
+
     It 'a job started by an older dispatcher keeps the old rule' {
         # no record of its runner and none expected: running until its exit code is there
         $null = New-JobFolder 'j-old/s1'
@@ -230,7 +283,7 @@ Describe 'Dispatch.Tests' {
         $runner = Get-Content -LiteralPath (Join-Path $dir 'run.ps1') -Raw
         # the script by its own name (not an argument's), and both records renamed into place
         $runner | Should -Match ([regex]::Escape("-Command 'echo-args "))
-        $runner | Should -Match "Move-Item -LiteralPath '[^']*runner\.tmp' -Destination '[^']*runner\.txt' -Force"
+        $runner | Should -Match "\[IO\.File\]::Move\('[^']*runner\.tmp', '[^']*runner\.txt'\)"
         $runner | Should -Match "Move-Item -LiteralPath '[^']*exit\.tmp' -Destination '[^']*exit\.txt' -Force"
         # pwsh standing in for powershell.exe
         & $Pwsh -NoProfile -File (Join-Path $dir 'run.ps1') | Out-Null

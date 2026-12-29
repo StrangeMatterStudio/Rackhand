@@ -146,6 +146,61 @@ mod detached {
         assert!(!c.root(&format!("test -e /var/lib/rackhand-run/jobs/{JOB}/bad")).status.success());
     }
 
+    /// Nothing starts the supervisor (a stand-in for `systemd-run` that only says it did): the step is given up, a
+    /// supervisor that comes after all runs nothing, and the files can be cleaned (D233).
+    #[test]
+    fn a_supervisor_that_never_starts_ends_the_step() {
+        let c = with_wrapper(Container::start_systemd("systemd"), false);
+        assert!(c.root("printf '#!/bin/sh\\nexit 0\\n' > /usr/bin/systemd-run").status.success());
+        let job = format!("{JOB}/never");
+        assert!(run(&c, &["job-start", &job, "--", "/usr/local/bin/slow-echo", "1"]).status.success());
+        assert_eq!(status(&c, "never", 0)["state"], "starting");
+        assert!(!run(&c, &["job-clean", &job]).status.success(), "it may still start");
+        // As after a reboot: up for less long than when the step was queued.
+        let queued = format!("/var/lib/rackhand-run/jobs/{job}/queued");
+        assert!(c.root(&format!("test -s {queued} && echo 999999999999 > {queued}")).status.success());
+        let s = status(&c, "never", 0);
+        assert_eq!((s["state"].as_str(), s["exit_code"].as_i64()), (Some("not_started"), None), "{s}");
+        assert!(s["output"].as_str().unwrap().contains("never ran"), "{s}");
+        assert!(!run(&c, &["job-supervise", &job]).status.success(), "too late");
+        assert!(!c.root(&format!("test -e /var/lib/rackhand-run/jobs/{job}/output")).status.success(), "it ran");
+        assert!(run(&c, &["job-clean", &job]).status.success());
+        assert_eq!(status(&c, "never", 0)["state"], "unknown");
+    }
+
+    /// Without systemd to stop a unit, `job-stop` signals the command itself, and only the command: not another process
+    /// that has its pid by now (D232).
+    #[test]
+    fn job_stop_without_systemd_signals_only_the_command() {
+        let c = with_wrapper(Container::start_with("openrc", &["--init"]), true);
+        let job = format!("{JOB}/stop");
+        assert!(run(&c, &["job-start", &job, "--", "/usr/local/bin/slow-echo", "60"]).status.success());
+        assert_eq!(wait_for(&c, "stop", "running", Duration::from_secs(20))["state"], "running");
+        c.spawn_detached("root", "exec sleep 611");
+        let gone = |pattern: &str| {
+            let start = Instant::now();
+            while c.root(&format!("pgrep -f '{pattern}'")).status.success() {
+                if start.elapsed() > Duration::from_secs(3) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            true
+        };
+        // The record with another program's pid, as if it had been taken since.
+        let taken = c.root(&format!(
+            "cd /var/lib/rackhand-run/jobs/{job} && cp pid own && other=$(pgrep -f '[s]leep 611' | head -1) && sed \"s/^[0-9]*/$other/\" own > pid && cat own pid"
+        ));
+        assert!(taken.status.success(), "{taken:?}");
+        assert!(run(&c, &["job-stop", &job]).status.success());
+        assert!(!gone("[s]leep 611"), "another program was stopped: {}", String::from_utf8_lossy(&taken.stdout));
+        assert!(!gone("[s]low-echo 60"));
+        assert!(c.root(&format!("cd /var/lib/rackhand-run/jobs/{job} && mv own pid")).status.success());
+        assert!(run(&c, &["job-stop", &job]).status.success());
+        assert!(gone("[s]low-echo 60"), "the command still runs");
+        assert_eq!(status(&c, "stop", 0)["state"], "stopped");
+    }
+
     #[test]
     fn openrc_variant_same_behaviour() {
         // An init that reaps orphans, as on a real machine (`sleep` as PID 1 would leave the killed session as zombies).
