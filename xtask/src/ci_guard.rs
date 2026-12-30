@@ -699,6 +699,23 @@ mod tests {
         assert!(!check_release_workflow("on: [push]\njobs: {}\n").is_empty());
     }
 
+    /// D234: the second build is compared with the files that are uploaded, not with a build of its own.
+    #[test]
+    fn release_workflow_compares_the_files_it_uploads() {
+        let text = release_workflow();
+        let docs = YamlLoader::load_from_str(&text).unwrap();
+        let steps = docs[0]["jobs"]["artifacts"]["steps"].as_vec().unwrap();
+        let at = |needle: &str| {
+            steps.iter().position(|s| s["run"].as_str().is_some_and(|r| r.starts_with(needle))).unwrap_or_else(|| {
+                panic!("no step runs `{needle}`");
+            })
+        };
+        let build = at("cargo xtask release build --out dist ");
+        let repro = at("cargo xtask release repro --against dist");
+        let upload = steps.iter().position(|s| s["with"]["path"].as_str() == Some("dist/")).unwrap();
+        assert!(build < repro && repro < upload, "built, compared, and only then uploaded");
+    }
+
     fn upstream_push() -> Context {
         Context::from_fixture(&load_fixture("push-upstream").unwrap())
     }
