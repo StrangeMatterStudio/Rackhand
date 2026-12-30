@@ -1,8 +1,8 @@
 # Release builds on the maintainers' self-hosted runners (design 5.2, 13, D90, T91). A tag or a manual run builds every artifact
-# the same way a rebuild elsewhere would (`cargo xtask release build`), checks that two builds of the commit agree
-# (`cargo xtask release repro`), and uploads the files unsigned. No job here names a secret or a signing key: the maintainer
-# rebuilds the tag on a machine that is not a CI runner, checks that every hash matches this build, and signs offline
-# (docs/maintainers/signing.md). `cargo xtask ci-guard` checks all of this.
+# the same way a rebuild elsewhere would (`cargo xtask release build`), builds the hub and the probe once more in another
+# directory and checks that they are the same (`cargo xtask release repro`, D234), and uploads the files unsigned. No job here
+# names a secret or a signing key: the maintainer rebuilds the tag on a machine that is not a CI runner, checks that every hash
+# matches this build, and signs offline (docs/maintainers/signing.md). `cargo xtask ci-guard` checks all of this.
 name: release
 
 on:
@@ -32,8 +32,8 @@ jobs:
         run: ci/setup-toolchain.sh ebpf
       - name: Build every artifact
         run: cargo xtask release build --out dist --targets x86_64-unknown-linux-musl,x86_64-pc-windows-gnu
-      - name: Build the hub and the probe twice and compare
-        run: cargo xtask release repro
+      - name: Build the hub and the probe once more and compare
+        run: cargo xtask release repro --against dist
       - name: Upload the unsigned release
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

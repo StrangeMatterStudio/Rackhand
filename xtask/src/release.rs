@@ -5,9 +5,10 @@
 //! `lab-build` feature (the test release keys) fail the build. It writes the files, the rendered installers and an unsigned
 //! `manifest.json` to a directory. It never holds a signing key: the maintainer signs offline (`docs/maintainers/signing.md`).
 //!
-//! `repro` builds a tag twice, from two copies at different paths with different target directories, and compares the hashes.
+//! `repro` builds a commit twice, from two copies at different paths, and compares the hashes. `repro --against <dir>` takes the
+//! release that `build` left in a directory for the first of the two, so only one more build is needed (D234).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -380,6 +381,15 @@ fn parse_channel(args: &[String]) -> Result<rackhand_release::manifest::Channel>
     }
 }
 
+/// `--against <dir>`, the only thing `release repro` takes.
+fn parse_against(args: &[String]) -> Result<Option<PathBuf>> {
+    match args {
+        [] => Ok(None),
+        [flag, dir] if flag == "--against" => Ok(Some(PathBuf::from(dir))),
+        _ => bail!("usage: cargo xtask release repro [--against <dir>]"),
+    }
+}
+
 /// `release build [--out <dir>] [--targets <list>] [--channel stable|beta]`.
 fn build_command(args: &[String]) -> Result<()> {
     let src = workspace_root();
@@ -427,17 +437,32 @@ fn export(src: &Path, dir: &Path) -> Result<()> {
 /// The artifacts `repro` builds and compares.
 pub const REPRO: [&str; 2] = ["rackhand", "rackhand-probe"];
 
-/// Builds [`REPRO`] twice from the last commit, in two directories, and returns each build's hashes.
-pub fn repro_hashes() -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
+/// The hashes of [`REPRO`] as `release build` left them in `dir`.
+fn released_hashes(dir: &Path) -> Result<BTreeMap<String, String>> {
+    REPRO
+        .iter()
+        .map(|name| {
+            let file = artifact_name(name, LINUX_X86_64);
+            let path = dir.join(&file);
+            let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            Ok((file, sha256(&bytes)))
+        })
+        .collect()
+}
+
+/// Two builds of [`REPRO`] from the last commit, made in different directories, as each build's hashes. The first is the release
+/// in `against` when one is given (D234); otherwise both are built here.
+pub fn repro_hashes(against: Option<&Path>) -> Result<(BTreeMap<String, String>, BTreeMap<String, String>)> {
+    // read before anything is built, so a wrong directory fails at once
+    let released = against.map(released_hashes).transpose()?;
     let src = workspace_root();
     let epoch = commit_epoch(&src)?;
-    // RACKHAND_REPRO_KEEP=<dir> leaves both builds there, to find what differs
+    // RACKHAND_REPRO_KEEP=<dir> leaves the builds there, to find what differs
     let keep = std::env::var_os("RACKHAND_REPRO_KEEP").map(PathBuf::from);
     let base =
         keep.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("rackhand-repro-{}", std::process::id())));
     let _ = std::fs::remove_dir_all(&base);
-    let mut results = Vec::new();
-    for which in ["first", "second-in-another-place"] {
+    let build_in = |which: &str| -> Result<BTreeMap<String, String>> {
         let dir = base.join(which);
         let tree = dir.join("source");
         export(&src, &tree)?;
@@ -452,37 +477,45 @@ pub fn repro_hashes() -> Result<(BTreeMap<String, String>, BTreeMap<String, Stri
             only: Some(REPRO.iter().map(|s| s.to_string()).collect()),
             channel: Default::default(),
         };
-        results.push(build(&o)?);
+        let hashes = build(&o)?;
         let _ = std::fs::remove_dir_all(release_target_dir());
-    }
+        Ok(hashes)
+    };
+    let first = match released {
+        Some(hashes) => hashes,
+        None => build_in("first")?,
+    };
+    let second = build_in("second-in-another-place")?;
     if keep.is_none() {
         let _ = std::fs::remove_dir_all(&base);
     }
-    let second = results.pop().context("second build")?;
-    let first = results.pop().context("first build")?;
     Ok((first, second))
 }
 
-/// `release repro`: prints the hashes of two builds of the last commit and fails when any differs.
-fn repro_command() -> Result<()> {
-    let (first, second) = repro_hashes()?;
-    let mut differ = Vec::new();
+/// The names whose hash isn't the same in both builds, or that only one of them has.
+fn differing(first: &BTreeMap<String, String>, second: &BTreeMap<String, String>) -> Vec<String> {
+    let names: BTreeSet<&String> = first.keys().chain(second.keys()).collect();
+    names.into_iter().filter(|n| first.get(*n) != second.get(*n)).cloned().collect()
+}
+
+/// `release repro [--against <dir>]`: prints the hashes of two builds of the last commit and fails when any differs.
+fn repro_command(args: &[String]) -> Result<()> {
+    let against = parse_against(args)?;
+    let (first, second) = repro_hashes(against.as_deref())?;
     for (name, hash) in &first {
         let other = second.get(name).map(String::as_str).unwrap_or("missing");
         println!("{hash}  {name}\n{other}  {name} (second build)");
-        if other != hash {
-            differ.push(name.clone());
-        }
     }
+    let differ = differing(&first, &second);
     if differ.is_empty() { Ok(()) } else { bail!("the two builds differ: {}", differ.join(", ")) }
 }
 
 pub fn run(args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         Some("build") => build_command(&args[1..]),
-        Some("repro") => repro_command(),
+        Some("repro") => repro_command(&args[1..]),
         _ => bail!(
-            "usage: cargo xtask release build [--out <dir>] [--targets <list>] [--channel stable|beta] | release repro"
+            "usage: cargo xtask release build [--out <dir>] [--targets <list>] [--channel stable|beta] | release repro [--against <dir>]"
         ),
     }
 }
@@ -572,6 +605,47 @@ mod tests {
         assert!(release_env().contains(&("RACKHAND_RELEASE", "1")));
     }
 
+    /// D234: `--against <dir>` takes the first build from a directory, and nothing else is taken for it, so a typo can't
+    /// pass for a check of the files that are there.
+    #[test]
+    fn repro_compares_with_a_directory_only_when_one_is_named() {
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_against(&[]).unwrap(), None);
+        assert_eq!(parse_against(&args(&["--against", "dist"])).unwrap(), Some(PathBuf::from("dist")));
+        for wrong in [&["--against"][..], &["--agianst", "dist"], &["dist"], &["--against", "dist", "more"]] {
+            assert!(parse_against(&args(wrong)).is_err(), "{wrong:?}");
+        }
+    }
+
+    /// D234: the first build is the files as they are in the directory, and one that isn't there is an error, not a match.
+    #[test]
+    fn repro_reads_the_hashes_of_the_release_in_a_directory() {
+        let dir = std::env::temp_dir().join(format!("rackhand-against-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (hub, probe) = (artifact_name("rackhand", LINUX_X86_64), artifact_name("rackhand-probe", LINUX_X86_64));
+        std::fs::write(dir.join(&hub), b"the hub").unwrap();
+        std::fs::write(dir.join("install.sh"), b"not compared").unwrap();
+        let missing = released_hashes(&dir).unwrap_err();
+        assert!(format!("{missing:#}").contains(&probe), "{missing:#}");
+        std::fs::write(dir.join(&probe), b"the probe").unwrap();
+        let hashes = released_hashes(&dir).unwrap();
+        assert_eq!(hashes, BTreeMap::from([(hub, sha256(b"the hub")), (probe, sha256(b"the probe"))]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hash_that_differs_or_is_in_one_build_only_is_found() {
+        let of = |list: &[(&str, &str)]| {
+            list.iter().map(|(n, h)| (n.to_string(), h.to_string())).collect::<BTreeMap<_, _>>()
+        };
+        let first = of(&[("hub", "aa"), ("probe", "bb")]);
+        assert_eq!(differing(&first, &first), Vec::<String>::new());
+        assert_eq!(differing(&first, &of(&[("hub", "aa"), ("probe", "cc")])), ["probe"]);
+        assert_eq!(differing(&first, &of(&[("hub", "aa")])), ["probe"]);
+        assert_eq!(differing(&of(&[("hub", "aa")]), &first), ["probe"]);
+    }
+
     #[test]
     fn unknown_targets_are_refused() {
         assert!(parse_targets(&["--targets".into(), "i686-pc-windows-msvc".into()]).is_err());
@@ -630,7 +704,7 @@ mod slow_tests {
     mod repro {
         #[test]
         fn two_builds_identical_hashes() {
-            let (first, second) = super::super::repro_hashes().unwrap();
+            let (first, second) = super::super::repro_hashes(None).unwrap();
             // the names sort as strings: `rackhand-probe-...` before `rackhand-x86_64-...`
             assert_eq!(
                 first.keys().collect::<Vec<_>>(),
