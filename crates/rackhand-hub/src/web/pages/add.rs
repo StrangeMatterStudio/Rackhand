@@ -170,6 +170,7 @@ fn recent(web: &Web) -> Vec<(String, String, String)> {
                  LEFT JOIN events e ON e.id = (
                    SELECT id FROM events WHERE machine_id = m.id
                      AND kind IN ('machine.ssh_test_passed', 'machine.ssh_test_failed')
+                     AND at_ms >= m.enrolled_at
                    ORDER BY at_ms DESC LIMIT 1)
                  WHERE m.state IN ('pending', 'enrolled') AND m.enrolled_at >= ?1 AND m.driver IS NULL
                  ORDER BY m.enrolled_at DESC LIMIT 50",

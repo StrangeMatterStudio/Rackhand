@@ -51,6 +51,8 @@ struct MachinePage {
     /// The level the admin may change it to, and the form's token.
     change_to: Option<&'static str>,
     csrf: String,
+    /// Whether the admin may ask for a new join command.
+    rejoin: bool,
     /// What went wrong with one of its buttons.
     notice: Option<String>,
     id: String,
@@ -296,8 +298,12 @@ pub(super) fn show_machine(web: &Web, ctx: &Ctx, id: &str, code: StatusCode, not
         .as_ref()
         .filter(|_| can_confirm)
         .and_then(|b| b.guests.iter().find(|g| Some(g.1.as_str()) == asked))
-        .map(|g| binding_dialog(&ctx.csrf, &id, g))
-        .unwrap_or_default();
+        .map(|g| binding_dialog(&ctx.csrf, &id, g));
+    let admin = ctx.user.as_ref().is_some_and(|u| allowed(u.role, Permission::Administer));
+    let controls = super::machine_controls::find(web, &id).ok().flatten().filter(|_| admin);
+    let confirm = confirm.or_else(|| controls.as_ref().and_then(|c| c.dialog(ctx))).unwrap_or_default();
+    // cut off, and waiting for its new join command
+    let waiting = state == "revoked" && row.as_ref().is_some_and(|r| r.health == "pending");
     let page = MachinePage {
         shell: Shell::at(web, ctx, &name, &format!("/machines/{id}")),
         health: row.as_ref().map(|r| r.health.clone()).unwrap_or_else(|| "ok".into()),
@@ -305,11 +311,12 @@ pub(super) fn show_machine(web: &Web, ctx: &Ctx, id: &str, code: StatusCode, not
         policy: row.as_ref().map(|r| r.policy.clone()).unwrap_or_default(),
         confirm,
         can_confirm,
-        change_to: ctx
-            .user
-            .as_ref()
-            .filter(|u| allowed(u.role, Permission::Administer) && state == "enrolled" && kind != "appliance")
-            .map(|_| if access == "monitor" { "managed" } else { "monitor" }),
+        change_to: (admin && state == "enrolled" && kind != "appliance").then_some(if access == "monitor" {
+            "managed"
+        } else {
+            "monitor"
+        }),
+        rejoin: controls.as_ref().is_some_and(|c| c.takes_a_command()),
         csrf: ctx.csrf.clone(),
         notice: notice.map(str::to_string),
         silent_since: silent_since(web, &id),
@@ -319,7 +326,7 @@ pub(super) fn show_machine(web: &Web, ctx: &Ctx, id: &str, code: StatusCode, not
         kind,
         os,
         access,
-        state,
+        state: if waiting { "pending".into() } else { state },
         capture: capture(&caps),
         incidents,
         services,

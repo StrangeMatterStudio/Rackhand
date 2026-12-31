@@ -573,6 +573,9 @@ mod forms;
 #[path = "shell_tests.rs"]
 mod shell;
 
+#[path = "controls_tests.rs"]
+mod controls;
+
 mod settings {
     use super::*;
 

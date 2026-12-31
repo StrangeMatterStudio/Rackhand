@@ -10,7 +10,7 @@ use crate::web::auth::flow::to_step_up;
 use crate::web::auth::step_up;
 use crate::web::{Ctx, Web};
 
-fn machine_id(path: &str) -> Option<&str> {
+pub(super) fn machine_id(path: &str) -> Option<&str> {
     let id = path.strip_prefix("/machines/")?.split('/').next()?;
     (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then_some(id)
 }
@@ -152,7 +152,7 @@ pub(super) async fn level(web: &Web, ctx: &Ctx) -> Response<Body> {
     if let Err(e) = web.0.audit.append(&user.name, "machine.level_change_issued", Some(id), &data).await {
         tracing::error!(error = %e, "audit");
     }
-    let os = if kind == "alpine" || kind == "windows" { kind.as_str() } else { "linux" };
+    let os = super::machine_controls::system(&kind);
     let lines = super::add::install_commands(web, ctx, os, &ticket, token.as_str(), monitor, mode == "remote");
     let effect = if monitor {
         "It removes the hub's users, keys, sudoers file and command list, so the hub can no longer act on the machine."

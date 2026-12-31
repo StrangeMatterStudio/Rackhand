@@ -1,0 +1,237 @@
+//! The controls on a machine's page (7.3.12, D235, D236). Which role may ask, and the CSRF token, are tested for every
+//! route through the route table.
+
+use std::sync::atomic::{AtomicI64, Ordering as Atomic};
+
+use super::shell::{block, plain, see, submit};
+use super::*;
+
+const TICKET: &str = "rackhand1:0000000000000000000000000000000000000000000000000000000000000001@192.0.2.10:7443";
+const ID: &str = "01JD0000000000000000000009";
+
+/// The app, an admin's session, and by how much its clock is ahead.
+async fn ready(name: &str) -> (App, String, Arc<AtomicI64>) {
+    let ahead = Arc::new(AtomicI64::new(0));
+    let clock = ahead.clone();
+    let app = app_with(name, move |web| {
+        let registry = crate::registry::Registry::load(web.db().clone()).unwrap();
+        web.with_registry(registry)
+            .with_ticket(Arc::new(|| Some(TICKET.to_string())))
+            .with_clock(Arc::new(move || now_ms() + clock.load(Atomic::SeqCst)))
+    })
+    .await;
+    complete_first_run(&app, SETUP_CODE).await;
+    let admin = session_for(&app.db, Role::Admin).await;
+    (app, admin, ahead)
+}
+
+/// A machine `web1`; `with` replaces or adds columns.
+async fn machine(app: &App, id: &str, with: &[(&'static str, Value)]) {
+    let site: String = app.db.readers().with(|c| c.query_row("SELECT id FROM sites", [], |r| r.get(0))).unwrap();
+    let mut row = Row::from([
+        ("id", Value::Text(id.into())),
+        ("site_id", Value::Text(site)),
+        ("name", word("web1")),
+        ("kind", word("linux")),
+        ("access", word("managed")),
+        ("state", word("pending")),
+    ]);
+    row.extend(with.iter().cloned());
+    app.db.writer().send(WriteCmd::Batch(vec![RowWrite::insert("machines", row)])).await.unwrap();
+}
+
+fn word(text: &str) -> Value {
+    Value::Text(text.into())
+}
+
+fn joined() -> Vec<(&'static str, Value)> {
+    vec![
+        ("state", word("enrolled")),
+        ("enrolled_at", Value::Integer(1)),
+        ("probe_endpoint_id", Value::Text("ab".repeat(32))),
+    ]
+}
+
+async fn step_up(app: &App, cookie: &str, at: i64) {
+    let hash: [u8; 32] = Sha256::digest(cookie.split_once('=').unwrap().1.as_bytes()).into();
+    session::set_step_up(&app.db, &hash, at).await.unwrap();
+}
+
+fn one<T: rusqlite::types::FromSql>(app: &App, sql: &str) -> T {
+    app.db.readers().with(|c| c.query_row(sql, [], |r| r.get(0))).unwrap()
+}
+
+fn state(app: &App) -> String {
+    one(app, &format!("SELECT state FROM machines WHERE id = '{ID}'"))
+}
+
+/// The machine's page with a question open: the dialog.
+async fn dialog(app: &App, cookie: &str, asked: &str) -> String {
+    let html = see(app, &format!("/machines/{ID}?confirm={asked}"), cookie).await;
+    block(&html, "<dialog", "</dialog>").to_string()
+}
+
+fn page() -> String {
+    format!("/machines/{ID}")
+}
+
+fn rejoin() -> String {
+    format!("/machines/{ID}/rejoin")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_never_joined_gets_a_new_command_without_a_code() {
+    let (app, admin, _) = ready("controls-new").await;
+    let (code, _) = submit(
+        &app,
+        &admin,
+        "/add/machine",
+        &[("name", "web1"), ("os", "alpine"), ("access", "monitor"), ("mode", "remote")],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let id: String = one(&app, "SELECT id FROM machines WHERE name = 'web1'");
+    let at = format!("/machines/{id}");
+    let html = see(&app, &at, &admin).await;
+    assert!(html.contains(&format!("href=\"{at}?confirm=rejoin\"")), "the page offers it: {html}");
+    assert!(!html.contains(&format!("action=\"{at}/rejoin\"")), "and asks first");
+    let html = see(&app, &format!("{at}?confirm=rejoin"), &admin).await;
+    let asked = plain(block(&html, "<dialog", "</dialog>"));
+    assert!(asked.contains("Every earlier command for it stops working") && !asked.contains("cut off"), "{asked}");
+    let (code, html) = submit(&app, &admin, &format!("{at}/rejoin"), &[]).await;
+    assert_eq!(code, StatusCode::OK, "no step-up: {html}");
+    let text = plain(&html).replace("&#x2F;", "/");
+    // as it was added
+    for part in ["wget -qO-", "--monitor", "--remote", "for 60 minutes", "Back to web1"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    let live = "SELECT count(*) FROM join_tokens WHERE used_at IS NULL AND expires_at > 0";
+    assert_eq!(one::<i64>(&app, live), 1, "the first command has ended");
+    assert_eq!(one::<String>(&app, "SELECT state FROM machines"), "pending");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_has_joined_is_cut_off_after_a_fresh_code() {
+    let (app, admin, ahead) = ready("controls-joined").await;
+    machine(&app, ID, &joined()).await;
+    let asked = dialog(&app, &admin, "rejoin").await;
+    let text = plain(&asked);
+    for part in ["Its probe is cut off now", "reports nothing until", "A job running on it isn't stopped"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(asked.contains(&format!("href=\"{}\"", page())) && asked.contains("autofocus"), "the safe choice: {asked}");
+
+    // a code first, one that is still fresh, and then back to the question
+    for old in [None, Some(now_ms() - 3_600_000)] {
+        if let Some(at) = old {
+            step_up(&app, &admin, at).await;
+        }
+        let csrf = csrf_of(&app, &admin).await;
+        let resp = send(&app.router, post(&rejoin(), &admin, &[("csrf", csrf.as_str())])).await;
+        assert_eq!((resp.status(), location(&resp).as_deref()), (StatusCode::SEE_OTHER, Some("/step-up")));
+        let next = resp.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap();
+        assert!(next.contains(&format!("{}?confirm=rejoin;", page())), "{next}");
+        assert_eq!(state(&app), "enrolled");
+        assert_eq!(one::<i64>(&app, "SELECT count(*) FROM join_tokens"), 0);
+    }
+
+    step_up(&app, &admin, now_ms()).await;
+    let (code, html) = submit(&app, &admin, &rejoin(), &[]).await;
+    assert_eq!(code, StatusCode::OK, "{html}");
+    let text = plain(&html);
+    let at = text.find("--token ").expect("the command") + 8;
+    let token: String = text[at..].chars().take_while(char::is_ascii_alphanumeric).collect();
+    assert!(token.len() >= 26 && !text.contains("--monitor") && !text.contains("--remote"), "{text}");
+    assert_eq!(state(&app), "revoked");
+    let logged: String =
+        one(&app, "SELECT action || ' ' || target || ' ' || data FROM audit_log WHERE action LIKE 'machine.%'");
+    assert!(logged.starts_with(&format!("machine.join_command_made {ID} ")) && !logged.contains(&token), "{logged}");
+
+    // it waits for the command while that works, and is revoked after that
+    let shown = |html: &str| (plain(html).contains("State: Pending"), plain(html).contains("State: Revoked"));
+    assert_eq!(shown(&see(&app, &page(), &admin).await), (true, false));
+    let list = see(&app, "/sites/home", &admin).await;
+    assert!(list.contains("data-health=\"pending\""), "{list}");
+    ahead.store(61 * 60_000, Atomic::SeqCst);
+    assert_eq!(shown(&see(&app, &page(), &admin).await), (false, true));
+    assert!(see(&app, "/sites/home", &admin).await.contains("data-health=\"revoked\""));
+    // and can be asked for another
+    assert!(see(&app, &page(), &admin).await.contains("?confirm=rejoin"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remote_machines_running_job_is_said_to_fail() {
+    let (app, admin, _) = ready("controls-remote").await;
+    let mut with = joined();
+    with.push(("mode", word("remote")));
+    machine(&app, ID, &with).await;
+    let text = plain(&dialog(&app, &admin, "rejoin").await);
+    assert!(text.contains("A job running on it fails") && !text.contains("isn't stopped"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_an_admin_is_offered_a_command_and_only_for_a_probe() {
+    let (app, admin, _) = ready("controls-offered").await;
+    machine(&app, ID, &joined()).await;
+    for role in [Role::Viewer, Role::Responder] {
+        let cookie = session_for(&app.db, role).await;
+        let html = see(&app, &format!("{}?confirm=rejoin", page()), &cookie).await;
+        assert!(
+            !html.contains("<dialog open") && !html.contains("confirm=rejoin") && !html.contains("/rejoin"),
+            "{html}"
+        );
+    }
+    let nas = "01JD0000000000000000000010";
+    machine(&app, nas, &[("name", word("nas")), ("kind", word("appliance")), ("state", word("enrolled"))]).await;
+    let html = see(&app, &format!("/machines/{nas}?confirm=rejoin"), &admin).await;
+    assert!(!html.contains("<dialog open") && !html.contains("confirm=rejoin"), "{html}");
+    step_up(&app, &admin, now_ms()).await;
+    let (code, html) = submit(&app, &admin, &format!("/machines/{nas}/rejoin"), &[]).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(plain(&html).contains("This machine has no probe"), "{html}");
+    let (code, _) = submit(&app, &admin, "/machines/01JD0000000000000000000099/rejoin", &[]).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+}
+
+/// No command can be shown, so nothing is cut off for one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hub_without_its_address_cuts_nothing_off() {
+    let app = app_with("controls-no-ticket", |web| {
+        let registry = crate::registry::Registry::load(web.db().clone()).unwrap();
+        web.with_registry(registry)
+    })
+    .await;
+    complete_first_run(&app, SETUP_CODE).await;
+    let admin = session_for(&app.db, Role::Admin).await;
+    machine(&app, ID, &joined()).await;
+    step_up(&app, &admin, now_ms()).await;
+    let (code, html) = submit(&app, &admin, &rejoin(), &[]).await;
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(plain(&html).contains("isn't ready"), "{html}");
+    assert_eq!(state(&app), "enrolled");
+}
+
+/// The Add page's list says how this join went, not the one before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ssh_test_from_before_the_join_isnt_shown_as_this_ones() {
+    let (app, admin, _) = ready("controls-recent").await;
+    let joined_at = now_ms() - 60_000;
+    machine(&app, ID, &[("enrolled_at", Value::Integer(joined_at)), ("probe_endpoint_id", word("e1"))]).await;
+    let event = |id: &str, at: i64| {
+        Row::from([
+            ("id", word(id)),
+            ("machine_id", word(ID)),
+            ("kind", word("machine.ssh_test_failed")),
+            ("severity", word("warning")),
+            ("at_ms", Value::Integer(at)),
+            ("data", word(r#"{"account":"rackhand","reason":"the old reason"}"#)),
+        ])
+    };
+    let writer = app.db.writer().clone();
+    let add = |row: Row| writer.send(WriteCmd::Batch(vec![RowWrite::insert("events", row)]));
+    add(event("e1", joined_at - 1)).await.unwrap();
+    let text = plain(&see(&app, "/add", &admin).await);
+    assert!(text.contains("waiting for the hub's SSH test") && !text.contains("the old reason"), "{text}");
+    add(event("e2", joined_at + 1)).await.unwrap();
+    assert!(plain(&see(&app, "/add", &admin).await).contains("the old reason"));
+}

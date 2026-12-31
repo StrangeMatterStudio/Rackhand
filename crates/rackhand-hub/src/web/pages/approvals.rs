@@ -105,7 +105,7 @@ fn show(web: &Web, ctx: &Ctx, code: StatusCode, notice: Option<&str>) -> Respons
                         action: format!("/approvals/{}/reject", a.id),
                         keep: "Keep it waiting",
                         does: "Reject".into(),
-                        back: "/approvals",
+                        back: "/approvals".into(),
                     };
                     ask.html(&ctx.csrf)
                 })

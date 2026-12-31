@@ -33,7 +33,7 @@ pub(super) fn cells(row: &str) -> Vec<String> {
         .collect()
 }
 
-fn block<'a>(html: &'a str, open: &str, close: &str) -> &'a str {
+pub(super) fn block<'a>(html: &'a str, open: &str, close: &str) -> &'a str {
     let at = html.find(open).unwrap_or_else(|| panic!("no {open}: {html}"));
     &html[at..at + html[at..].find(close).unwrap_or(html.len() - at)]
 }
@@ -51,13 +51,13 @@ async fn ready(name: &str) -> (App, String) {
     (app, admin)
 }
 
-async fn see(app: &App, path: &str, cookie: &str) -> String {
+pub(super) async fn see(app: &App, path: &str, cookie: &str) -> String {
     let resp = send(&app.router, get(path, cookie)).await;
     assert!(resp.status().is_success(), "{path}: {}", resp.status());
     text(resp).await
 }
 
-async fn submit(app: &App, cookie: &str, path: &str, fields: &[(&str, &str)]) -> (StatusCode, String) {
+pub(super) async fn submit(app: &App, cookie: &str, path: &str, fields: &[(&str, &str)]) -> (StatusCode, String) {
     let csrf = csrf_of(app, cookie).await;
     let mut all = vec![("csrf", csrf.as_str())];
     all.extend_from_slice(fields);

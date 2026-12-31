@@ -79,11 +79,13 @@ pub(super) fn machines(web: &Web, now: i64, site: Option<&str>) -> rusqlite::Res
                             AND i.state != 'resolved'),
                     (SELECT max(CASE i.severity WHEN 'critical' THEN 2 WHEN 'warning' THEN 1 ELSE 0 END)
                        FROM incidents i WHERE i.machine_id = m.id AND i.state != 'resolved'),
-                    coalesce(p.name, '')
+                    coalesce(p.name, ''),
+                    EXISTS (SELECT 1 FROM join_tokens t WHERE t.used_at IS NULL AND t.expires_at > ?2
+                            AND json_extract(t.bound, '$.machine_id') = m.id)
              FROM machines m JOIN sites s ON s.id = m.site_id LEFT JOIN policies p ON p.id = m.policy_id
              WHERE m.removed_at IS NULL AND (?1 IS NULL OR m.site_id = ?1) ORDER BY s.name, m.name",
         )?;
-        m.query_map([site], |r| {
+        m.query_map(rusqlite::params![site, now], |r| {
             let worst: Option<i64> = r.get(7)?;
             let worst = match worst {
                 Some(2) => Some("critical"),
@@ -91,12 +93,17 @@ pub(super) fn machines(web: &Web, now: i64, site: Option<&str>) -> rusqlite::Res
                 _ => None,
             };
             let (state, quarantine): (String, String) = (r.get(4)?, r.get(5)?);
+            let health = match health(&state, &quarantine, r.get(6)?, worst) {
+                // cut off for a new join command that still works (D236)
+                "revoked" if r.get(9)? => "pending",
+                other => other,
+            };
             Ok(MachineRow {
                 id: r.get(0)?,
                 site: r.get(1)?,
                 name: r.get(2)?,
                 kind: r.get(3)?,
-                health: health(&state, &quarantine, r.get(6)?, worst).to_string(),
+                health: health.to_string(),
                 state,
                 policy: r.get(8)?,
                 cpu: String::new(),

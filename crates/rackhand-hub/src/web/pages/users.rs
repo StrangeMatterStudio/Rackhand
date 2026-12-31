@@ -134,7 +134,7 @@ fn show(web: &Web, ctx: &Ctx, code: StatusCode, sent: Option<Form>, notice: Opti
             action: format!("/settings/users/{id}/disable"),
             keep: "Keep it",
             does: format!("Disable {}", u.name),
-            back: "/users",
+            back: "/users".into(),
         }),
         Some(("revoke", id)) => devices.iter().find(|d| d.id == id && d.revoked_at.is_none()).map(|d| Confirm {
             title: format!("Revoke {}?", d.name),
@@ -142,7 +142,7 @@ fn show(web: &Web, ctx: &Ctx, code: StatusCode, sent: Option<Form>, notice: Opti
             action: format!("/settings/devices/{id}/revoke"),
             keep: "Keep it",
             does: format!("Revoke {}", d.name),
-            back: "/users",
+            back: "/users".into(),
         }),
         _ => None,
     };
