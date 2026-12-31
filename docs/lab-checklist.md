@@ -82,3 +82,14 @@ The Windows-only checks are in [windows-checklist.md](windows-checklist.md).
 | --- | --- | --- |
 | 35 | Run the `unenroll` runbook on a managed test machine | It needs an admin approval with step-up; afterwards the machine's Rackhand users, services and files are gone and it is revoked on the hub |
 | 36 | `/usr/local/lib/rackhand/rackhand-probe uninstall` on the monitor test machine | `uninstalled`; the services, the `rackhand-probe` user and `/usr/local/lib/rackhand` are gone |
+
+## A machine's join command, and removing it (machines.md)
+
+| # | Do | Expect |
+| --- | --- | --- |
+| 37 | On a managed test machine's page, New join command | A dialog says that its probe is cut off; after a fresh code the new command is shown, the machine is Pending and its probe log shows the connection closed |
+| 38 | Restart the probe there; run the machine's first install command again | Both are refused |
+| 39 | Run the new command there, without uninstalling anything | It joins with a new key; the machine keeps its history, is Enrolled once the SSH test passes, and a runbook runs on it |
+| 40 | On a site's page, Add a machine; cancel, then add one | Both lead back to the site |
+| 41 | Start a runbook on the test machine and remove the machine while it runs; remove it again once the job ended | Refused with the job's name; then it is gone from the Overview, its site and Find, and its old page shows its history |
+| 42 | Add a machine of the same name and run its command on the same machine | It joins as a new machine, with no history |
