@@ -714,7 +714,15 @@ async fn pages_for_measuring() {
     let (app, admin) = ready("shell-measure").await;
     let long = "a-database-server-with-quite-a-long-name.storage.example";
     for (i, name) in ["web1", "web2", long, "nas1", "pve1", "dns1", "desk1", "switch1"].into_iter().enumerate() {
-        machine(&app, &format!("01JD000000000000000000000{i}"), name).await;
+        let id = format!("01JD000000000000000000000{i}");
+        machine(&app, &id, name).await;
+        let set = Row::from([
+            ("enrolled_at", Value::Integer(now_ms() - 86_400_000)),
+            ("probe_endpoint_id", Value::Text(format!("{i:064x}"))),
+        ]);
+        let joined = rackhand_store::RowUpdate { table: "machines", key: ("id", Value::Text(id)), set };
+        let joined = rackhand_store::RegistryChange { consume: None, writes: vec![], updates: vec![joined] };
+        app.db.writer().send(WriteCmd::RegistryChange(joined)).await.unwrap();
     }
     for (i, (severity, state, title)) in [
         ("critical", "open", "Disk /var/lib/containers fills in about 9 hours"),
@@ -760,7 +768,7 @@ async fn pages_for_measuring() {
                 ("id", Value::Text(format!("01JJOB{n}").replace('-', ""))),
                 ("kind", Value::Text("runbook".into())),
                 ("name", Value::Text(n.into())),
-                ("target", Value::Text(long.into())),
+                ("target", Value::Text("01JD0000000000000000000002".into())),
                 ("state", Value::Text(state.into())),
                 ("requested_by", Value::Text("admin".into())),
                 ("started_at", Value::Integer(now_ms())),
@@ -840,6 +848,9 @@ async fn pages_for_measuring() {
         ("dialog-discord", "/settings/notifiers?add=discord".into()),
         ("dialog-smtp", "/settings/notifiers?add=smtp".into()),
         ("dialog-machine", "/add?add=machine".into()),
+        ("dialog-machine-at-site", "/add?add=machine&from=/sites/home".into()),
+        ("dialog-rejoin", "/machines/01JD0000000000000000000002?confirm=rejoin".into()),
+        ("dialog-remove", "/machines/01JD0000000000000000000002?confirm=remove".into()),
         ("dialog-proxmox", "/add?add=proxmox".into()),
         ("dialog-device", "/add?add=device".into()),
         ("dialog-reject", format!("/approvals?confirm=reject:{approval}")),
@@ -870,6 +881,15 @@ async fn pages_for_measuring() {
     out.push(("user-created".into(), submit(&app, &admin, "/settings/users", &good).await.1));
     let machine = [("name", "web9"), ("os", "linux"), ("access", "managed"), ("mode", "local")];
     out.push(("install-command".into(), submit(&app, &admin, "/add/machine", &machine).await.1));
+    let session: [u8; 32] = Sha256::digest(admin.split_once('=').unwrap().1.as_bytes()).into();
+    session::set_step_up(&app.db, &session, now_ms()).await.unwrap();
+    // a machine's controls: refused, a new command, and removed (the job started above runs on the long name)
+    let page = |n: u32, then: &str| format!("/machines/01JD000000000000000000000{n}{then}");
+    out.push(("refused-remove".into(), submit(&app, &admin, &page(2, "/remove"), &[]).await.1));
+    out.push(("rejoin-command".into(), submit(&app, &admin, &page(0, "/rejoin"), &[]).await.1));
+    out.push(("machine-to-join-again".into(), see(&app, &page(0, ""), &admin).await));
+    out.push(("machine-removed".into(), submit(&app, &admin, &page(6, "/remove"), &[]).await.1));
+    out.push(("removed-machine".into(), see(&app, &page(6, ""), &admin).await));
     // first run
     let fresh = app_with("shell-measure-first", |w| w).await;
     let opened = open_first_run(&fresh).await;

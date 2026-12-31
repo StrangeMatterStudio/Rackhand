@@ -131,7 +131,7 @@ impl Target {
             body,
             action: format!("{}/remove", self.page()),
             keep: "Keep it",
-            does: format!("Remove {}", self.name),
+            does: "Remove it".into(),
             back: self.page(),
         }
     }

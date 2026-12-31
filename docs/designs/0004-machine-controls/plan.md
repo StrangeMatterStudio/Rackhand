@@ -18,7 +18,7 @@ Local runs are in WSL Ubuntu, from a clone on its own file system, with the targ
 | S7 | Dashboard: remove, its dialog, `POST /machines/{id}/remove`, the page after it, the removed machine's page | As S6, with every refusal shown on the page, the uninstall note per system, and no actions offered on, or accepted for, a removed machine | 3, 7 | Done: 4 new tests seen failing with the behavior taken out, then every dashboard, Incidents and `rackhand` test (274, one of them after its own mistake was corrected); clippy and arch-check clean |
 | S8 | Dashboard: the site page's button and `from` | Admin, viewer, a peer's site; Cancel and the result lead back; any other `from` is ignored | 6 | Done: the new test seen failing with `from` and the site check taken out, then every dashboard test (156); clippy and arch-check clean |
 | S9 | Documents: `docs/machines.md`, `docs/lab-checklist.md`, `0001-architecture` with D235 to D237 | Read against the built pages; `cargo xtask ci lint` | 7 | Done: read against the built pages, which showed two wrong sentences (below); `cargo xtask ci lint` clean |
-| S10 | The whole: run the hub and a probe end to end, look at the pages, open the pull request | `cargo xtask ci lint`, `clippy`, `unit`, `builds`, `win`, `it`; a built hub and probe in containers: join, new command, old one refused, join again, remove, add again; the machine, site and result pages at phone and desktop widths, light and dark; CI green on the pull request, then one run with `-f long=true` (the end of this group of tasks) | 8 | |
+| S10 | The whole: run the hub and a probe end to end, look at the pages, open the pull request | `cargo xtask ci lint`, `clippy`, `unit`, `builds`, `win`, `it`; a built hub and probe in containers: join, new command, old one refused, join again, remove, add again; the machine, site and result pages at phone and desktop widths, light and dark; CI green on the pull request, then one run with `-f long=true` (the end of this group of tasks) | 8 | Here done, CI to follow on the pull request: lint, clippy, unit (1142), builds and win clean; every container test (129) passed, with the end-to-end run as a test, `install_it::controls`; every page and dialog measured at 19 widths and the new ones looked at, phone and desktop, light and dark |
 
 ## Deviations
 
@@ -44,3 +44,7 @@ Recorded here as they happen, with the date and why.
 - the page after a removal and the documents said that a cut-off probe keeps trying to connect. It stops: `0x13` ends it
   with exit code 3, and its unit doesn't start it again. Both now say so. The user permissions table of
   `0001-architecture` 7.7.2 has a row for the two actions.
+- the page exporter for `measure.js` has the new pages and dialogs. It found the dialog's button cut off for a long
+  machine name on a narrow phone; the button now says "Remove it".
+- the container tests that S3 and S4 left for later (install, level, SSH, unenroll, key rotation, remote mode) ran after
+  S8 and passed.
