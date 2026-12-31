@@ -1,0 +1,25 @@
+# 0004 Machine controls: plan
+
+Design: [design.md](design.md). Tasks: TOOLS-1021, TOOLS-1022, TOOLS-1023. Branch: `machine-controls`, one pull request.
+Ten steps, fixed. In each step the tests are written first and seen failing, then the change, then the module's tests,
+clippy for the crate and `cargo xtask arch-check`; it is committed and pushed when verified. The pull request is opened
+in S10, so CI runs once for the whole change.
+
+Local runs are in WSL Ubuntu, from a clone on its own file system, with the target directory CI doesn't share.
+
+| Step | What | Tests first, and verification | Design | Status |
+| --- | --- | --- | --- | --- |
+| S1 | Store: schema version 3 with `removed_at` and `retired_endpoints`; `RemoveMachine`, `RejoinMachine`; `CreateJob`, joins, forms and level tokens refuse a removed or revoked target | A version 2 database gains the column and keeps its rows; each line of the table in section 3; every refusal, and a stale step row doesn't refuse for good; a token used by a join that was already waiting; a stale level token; no step-up for a joined machine; the second free name; removing twice; a new command expires every earlier token and revokes only a machine that joined | 3, 4, 7 | |
+| S2 | Closing live connections: the broadcast, `ProbeServer::with_revocations`, the watch beside each session | `probe_contract`: a connected probe is closed with `0x13` within a second and its exit code is 3; one that stalls a stream too; another machine's isn't; missed messages lead to a look; a revocation between connecting and serving closes it (a pause only tests can set) | 5 | |
+| S3 | Joining again: `KEY_RETIRED`, a revoked machine joins as new, the Registry's lock; the SSH test after it (restart, remote mode, rotated keys); `enroll` replaces a retired key once; the Windows installer's order | `join_contract`: a retired key is refused and the token still works; the id stays, `enrolled_at` is new, a managed machine is `pending`; still refused after the next join; a join held at the lock while a removal goes first admits nothing. SSH test: an old pass doesn't count, a revocation during the test stays, through the tunnel with the new key, own keys gone. Probe: the key is replaced after success, kept when the second join fails, mode 0600, one retry only, a leftover new key used again. Pester: the services stop before the copy and start again after a failure | 4, 5 | |
+| S4 | Registry: `remove_machine`, `new_join_command`, wired into the hub with `unenroll` | `join_contract`: earlier commands refused after a new one; a removed machine's name and hardware added again; all of it after a reload; unenrolled machines take a new command, appliances and removed ones don't | 3, 4 | |
+| S5 | Removed machines left out: Actions, Incidents, service checks, MCP, linked hubs, guest binding, Overview, site, Find, window picker, `/metrics` | One test for each row of the "Afterwards" table | 3 | |
+| S6 | Dashboard: the "Join command" card, its dialog, `POST /machines/{id}/rejoin` | Permission and CSRF tests through the route table; dialog text for joined and never joined; step-up and its return; the page with the command; Pending, then Revoked; refusals; the audit row without the token | 4, 7 | |
+| S7 | Dashboard: remove, its dialog, `POST /machines/{id}/remove`, the page after it, the removed machine's page | As S6, with every refusal shown on the page, the uninstall note per system, and no actions offered on, or accepted for, a removed machine | 3, 7 | |
+| S8 | Dashboard: the site page's button and `from` | Admin, viewer, a peer's site; Cancel and the result lead back; any other `from` is ignored | 6 | |
+| S9 | Documents: `docs/machines.md`, `docs/lab-checklist.md`, `0001-architecture` with D235 to D237 | Read against the built pages; `cargo xtask ci lint` | 7 | |
+| S10 | The whole: run the hub and a probe end to end, look at the pages, open the pull request | `cargo xtask ci lint`, `clippy`, `unit`, `builds`, `win`, `it`; a built hub and probe in containers: join, new command, old one refused, join again, remove, add again; the machine, site and result pages at phone and desktop widths, light and dark; CI green on the pull request, then one run with `-f long=true` (the end of this group of tasks) | 8 | |
+
+## Deviations
+
+Recorded here as they happen, with the date and why.
