@@ -170,16 +170,15 @@ async fn a_remote_machines_running_job_is_said_to_fail() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn only_an_admin_is_offered_a_command_and_only_for_a_probe() {
+async fn only_an_admin_is_offered_the_controls_and_a_command_only_for_a_probe() {
     let (app, admin, _) = ready("controls-offered").await;
     machine(&app, ID, &joined()).await;
     for role in [Role::Viewer, Role::Responder] {
         let cookie = session_for(&app.db, role).await;
-        let html = see(&app, &format!("{}?confirm=rejoin", page()), &cookie).await;
-        assert!(
-            !html.contains("<dialog open") && !html.contains("confirm=rejoin") && !html.contains("/rejoin"),
-            "{html}"
-        );
+        for asked in ["rejoin", "remove"] {
+            let html = see(&app, &format!("{}?confirm={asked}", page()), &cookie).await;
+            assert!(!html.contains("<dialog open") && !html.contains("confirm="), "{html}");
+        }
     }
     let nas = "01JD0000000000000000000010";
     machine(&app, nas, &[("name", word("nas")), ("kind", word("appliance")), ("state", word("enrolled"))]).await;
@@ -234,4 +233,207 @@ async fn an_ssh_test_from_before_the_join_isnt_shown_as_this_ones() {
     assert!(text.contains("waiting for the hub's SSH test") && !text.contains("the old reason"), "{text}");
     add(event("e2", joined_at + 1)).await.unwrap();
     assert!(plain(&see(&app, "/add", &admin).await).contains("the old reason"));
+}
+
+fn remove() -> String {
+    format!("/machines/{ID}/remove")
+}
+
+fn row(columns: &[(&'static str, Value)]) -> Row {
+    columns.iter().cloned().collect()
+}
+
+async fn insert(app: &App, table: &'static str, columns: &[(&'static str, Value)]) {
+    app.db.writer().send(WriteCmd::Batch(vec![RowWrite::insert(table, row(columns))])).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_is_removed_after_a_fresh_code_and_its_name_is_free() {
+    let app = app_with("controls-remove", |web| {
+        let db = web.db().clone();
+        let bus = crate::bus::Bus::new();
+        let ingest = crate::ingest::Ingest::new(db.clone(), bus.clone(), Arc::new(pages::Roomy));
+        let registry = crate::registry::Registry::load(db.clone()).unwrap();
+        web.with_incidents(crate::incidents::Incidents::new(db, ingest, bus))
+            .with_registry(registry)
+            .with_ticket(Arc::new(|| Some(TICKET.to_string())))
+    })
+    .await;
+    complete_first_run(&app, SETUP_CODE).await;
+    let admin = session_for(&app.db, Role::Admin).await;
+    machine(&app, ID, &joined()).await;
+    insert(
+        &app,
+        "incidents",
+        &[
+            ("id", word("01JD00000000000000000000I1")),
+            ("machine_id", word(ID)),
+            ("dedupe_key", word("web1:cpu")),
+            ("kind", word("cpu.busy")),
+            ("severity", word("warning")),
+            ("state", word("open")),
+            ("title", word("CPU busy")),
+            ("opened_at", Value::Integer(1)),
+        ],
+    )
+    .await;
+    let html = see(&app, &page(), &admin).await;
+    assert!(html.contains(&format!("href=\"{}?confirm=remove\"", page())) && !html.contains("/remove\""), "{html}");
+    let asked = dialog(&app, &admin, "remove").await;
+    let text = plain(&asked);
+    for part in ["Remove web1?", "this uninstalls nothing on the machine", "run the unenroll runbook on it first"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!text.contains("Proxmox"), "{text}");
+    assert!(asked.find("Keep it").unwrap() < asked.find("danger").unwrap(), "the safe choice first: {asked}");
+
+    let csrf = csrf_of(&app, &admin).await;
+    let resp = send(&app.router, post(&remove(), &admin, &[("csrf", csrf.as_str())])).await;
+    assert_eq!((resp.status(), location(&resp).as_deref()), (StatusCode::SEE_OTHER, Some("/step-up")));
+    let next = resp.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(next.contains(&format!("{}?confirm=remove;", page())), "{next}");
+    assert_eq!(state(&app), "enrolled");
+
+    step_up(&app, &admin, now_ms()).await;
+    let (code, html) = submit(&app, &admin, &remove(), &[]).await;
+    assert_eq!(code, StatusCode::OK, "{html}");
+    let text = plain(&html).replace("&#x2F;", "/");
+    for part in ["web1 was removed", "/usr/local/lib/rackhand/rackhand-probe uninstall", "Back to home"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(html.contains("href=\"/sites/home\""), "{html}");
+    let resolved: String = one(&app, "SELECT state || ' by ' || resolved_by FROM incidents");
+    assert_eq!(resolved, "resolved by machine removed");
+    let logged: String = one(
+        &app,
+        "SELECT target || ' ' || json_extract(data, '$.name') FROM audit_log WHERE action = 'machine.removed'",
+    );
+    assert_eq!(logged, format!("{ID} web1"), "with the name it had");
+
+    // its page is its history, and offers nothing
+    let html = see(&app, &format!("{}?confirm=remove", page()), &admin).await;
+    let text = plain(&html);
+    assert!(text.contains("web1 (removed)") && text.contains("State: Removed") && text.contains("Removed "), "{text}");
+    let main = block(&html, "id=\"main\"", "</main>");
+    assert!(!main.contains("<form") && !main.contains("confirm=") && !main.contains("<dialog"), "{main}");
+    assert!(!plain(main).contains("Healthy"), "{main}");
+    let (code, html) = submit(&app, &admin, &remove(), &[]).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(plain(&html).contains("This machine was removed"), "{html}");
+    assert_eq!(one::<i64>(&app, "SELECT count(*) FROM audit_log WHERE action = 'machine.removed'"), 1);
+    // and the next web1 is a new machine
+    let (code, _) = submit(
+        &app,
+        &admin,
+        "/add/machine",
+        &[("name", "web1"), ("os", "linux"), ("access", "managed"), ("mode", "local")],
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_machine_takes_no_change() {
+    let (app, admin, _) = ready("controls-removed").await;
+    machine(&app, ID, &joined()).await;
+    let cmd = rackhand_store::RemoveMachine { id: ID.into(), now_ms: 1, stepped_up: true, secrets: vec![] };
+    app.db.writer().send(WriteCmd::RemoveMachine(cmd)).await.unwrap();
+    // without a code too: there is nothing to give one for
+    for (path, field) in [
+        ("rejoin", ("x", "x")),
+        ("remove", ("x", "x")),
+        ("level", ("access", "monitor")),
+        ("host-key/accept", ("fingerprint", "SHA256:x")),
+        ("binding/confirm", ("guest", "{}")),
+    ] {
+        let (code, html) = submit(&app, &admin, &format!("{}/{path}", page()), &[field]).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{path}: {html}");
+        assert!(plain(&html).contains("This machine was removed"), "{path}: {html}");
+    }
+    assert_eq!(one::<i64>(&app, "SELECT count(*) FROM join_tokens"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_refusal_to_remove_is_said_on_the_page() {
+    let (app, admin, _) = ready("controls-refused").await;
+    let mut with = joined();
+    with.push(("kind", word("hypervisor")));
+    machine(&app, ID, &with).await;
+    let guest = "01JD0000000000000000000011";
+    let on_it = format!(r#"{{"cluster":"{ID}","node":"pve","type":"lxc","vmid":1}}"#);
+    machine(&app, guest, &[("name", word("ct1")), ("state", word("enrolled")), ("proxmox_ref", Value::Text(on_it))])
+        .await;
+    let text = plain(&dialog(&app, &admin, "remove").await);
+    assert!(text.contains("One machine is bound to it as its Proxmox host, and that binding ends"), "{text}");
+    step_up(&app, &admin, now_ms()).await;
+    let set = |table: &'static str, id: &str, columns: &[(&'static str, Value)]| {
+        let change = rackhand_store::RowUpdate { table, key: ("id", Value::Text(id.into())), set: row(columns) };
+        let change = rackhand_store::RegistryChange { consume: None, writes: vec![], updates: vec![change] };
+        let writer = app.db.writer().clone();
+        async move { writer.send(WriteCmd::RegistryChange(change)).await.unwrap() }
+    };
+    let refused = async |why: &str| {
+        let (code, html) = submit(&app, &admin, &remove(), &[]).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{why}");
+        assert!(plain(&html).contains(why), "{why}: {}", plain(&html));
+        assert_eq!(state(&app), "enrolled", "{why}");
+    };
+    let job = [
+        ("id", word("j1")),
+        ("kind", word("runbook")),
+        ("name", word("patch")),
+        ("target", word(ID)),
+        ("requested_by", word("admin")),
+        ("state", word("running")),
+    ];
+    insert(&app, "jobs", &job).await;
+    refused("A job is running on it (patch). Wait for it to end.").await;
+    let step = [("job_id", word("j1")), ("step_id", word("upgrade")), ("state", word("running"))];
+    insert(&app, "job_steps", &step).await;
+    set("jobs", "j1", &[("state", word("timed_out")), ("ended_at", Value::Integer(now_ms()))]).await;
+    refused("A step of the job patch is still running on it, though the job timed out").await;
+    set("jobs", "j1", &[("state", word("failed"))]).await;
+    set("machines", ID, &[("quarantine", word("active"))]).await;
+    refused("It is quarantined. Release it first").await;
+    set("machines", ID, &[("quarantine", word("none"))]).await;
+    set("machines", guest, &[("quarantine", word("active"))]).await;
+    refused("Its guest ct1 is quarantined or has a running job").await;
+    set("machines", guest, &[("quarantine", word("none"))]).await;
+    let (code, _) = submit(&app, &admin, &remove(), &[]).await;
+    assert_eq!(code, StatusCode::OK);
+    let bound: Option<String> = one(&app, &format!("SELECT proxmox_ref FROM machines WHERE id = '{guest}'"));
+    assert_eq!(bound, None);
+}
+
+/// What the question and the page after it say to do on the machine itself, by what is installed there.
+#[tokio::test(flavor = "multi_thread")]
+async fn uninstalling_is_explained_for_each_kind() {
+    let (app, admin, _) = ready("controls-kinds").await;
+    step_up(&app, &admin, now_ms()).await;
+    let with = |more: &[(&'static str, Value)]| [joined(), more.to_vec()].concat();
+    let monitor = ("access", word("monitor"));
+    let command = "rackhand-probe uninstall";
+    for (n, columns, asked, after, uninstall) in [
+        (1, with(&[monitor]), "The next page has the command that does", "keeps trying to connect", true),
+        (2, with(&[("kind", word("windows"))]), "no uninstall command for Windows", "its services stay there", false),
+        (3, vec![], "It never joined, and its join command stops working", "its name can be used again", false),
+        (4, vec![("kind", word("appliance"))], "Nothing is installed on it", "its name can be used again", false),
+    ] {
+        let id = format!("01JD000000000000000000002{n}");
+        let name = format!("k{n}");
+        let key = ("probe_endpoint_id", Value::Text(format!("{n}").repeat(64)));
+        let mut columns = columns;
+        if columns.iter().any(|c| c.0 == "probe_endpoint_id") {
+            columns.push(key);
+        }
+        columns.push(("name", word(&name)));
+        machine(&app, &id, &columns).await;
+        let html = see(&app, &format!("/machines/{id}?confirm=remove"), &admin).await;
+        let text = plain(block(&html, "<dialog", "</dialog>"));
+        assert!(text.contains(asked), "{name}: {text}");
+        let (code, html) = submit(&app, &admin, &format!("/machines/{id}/remove"), &[]).await;
+        assert_eq!(code, StatusCode::OK, "{name}");
+        let text = plain(&html);
+        assert!(text.contains(after) && text.contains(command) == uninstall, "{name}: {text}");
+    }
 }

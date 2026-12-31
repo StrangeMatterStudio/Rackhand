@@ -1,5 +1,6 @@
-//! What an admin does about a machine as a whole, on its page (7.3.12): a new join command (D236). It cuts off a machine
-//! that has joined, so it asks first, and for a fresh code; one that never joined has nothing to cut off.
+//! What an admin does about a machine as a whole, on its page (7.3.12): a new join command (D236), and removing it
+//! (D235). Both cut off a machine that has joined, so they ask first, and for a fresh code; one that never joined has
+//! nothing to cut off.
 
 use axum::body::Body;
 use axum::http::{Response, StatusCode};
@@ -18,6 +19,7 @@ use crate::web::{Ctx, Web};
 pub(super) struct Target {
     id: String,
     name: String,
+    site: String,
     kind: String,
     access: String,
     mode: String,
@@ -25,24 +27,34 @@ pub(super) struct Target {
     joined: bool,
     /// Appliances, and a host the hub reaches through its API alone, have none.
     probe: bool,
+    /// Machines bound to it as their Proxmox host.
+    guests: i64,
+    pub removed_at: Option<i64>,
 }
 
 pub(super) fn find(web: &Web, id: &str) -> rusqlite::Result<Option<Target>> {
     web.0.db.readers().with(|c| {
         c.query_row(
-            "SELECT id, name, kind, access, mode, probe_endpoint_id IS NOT NULL OR enrolled_at IS NOT NULL,
-                    kind != 'appliance' AND (driver IS NULL OR probe_endpoint_id IS NOT NULL)
-             FROM machines WHERE id = ?1",
+            "SELECT m.id, m.name, s.name, m.kind, m.access, m.mode,
+                    m.probe_endpoint_id IS NOT NULL OR m.enrolled_at IS NOT NULL,
+                    m.kind != 'appliance' AND (m.driver IS NULL OR m.probe_endpoint_id IS NOT NULL),
+                    (SELECT count(*) FROM machines g
+                     WHERE json_extract(g.proxmox_ref, '$.cluster') = m.id AND g.removed_at IS NULL),
+                    m.removed_at
+             FROM machines m JOIN sites s ON s.id = m.site_id WHERE m.id = ?1",
             [id],
             |r| {
                 Ok(Target {
                     id: r.get(0)?,
                     name: r.get(1)?,
-                    kind: r.get(2)?,
-                    access: r.get(3)?,
-                    mode: r.get(4)?,
-                    joined: r.get(5)?,
-                    probe: r.get(6)?,
+                    site: r.get(2)?,
+                    kind: r.get(3)?,
+                    access: r.get(4)?,
+                    mode: r.get(5)?,
+                    joined: r.get(6)?,
+                    probe: r.get(7)?,
+                    guests: r.get(8)?,
+                    removed_at: r.get(9)?,
                 })
             },
         )
@@ -52,7 +64,7 @@ pub(super) fn find(web: &Web, id: &str) -> rusqlite::Result<Option<Target>> {
 
 impl Target {
     pub fn takes_a_command(&self) -> bool {
-        self.probe
+        self.probe && self.removed_at.is_none()
     }
 
     fn page(&self) -> String {
@@ -63,6 +75,7 @@ impl Target {
     pub fn dialog(&self, ctx: &Ctx) -> Option<String> {
         let ask = match ui::asked(ctx, "confirm")? {
             "rejoin" if self.takes_a_command() => self.ask_rejoin(),
+            "remove" if self.removed_at.is_none() => self.ask_remove(),
             _ => return None,
         };
         Some(ask.html(&ctx.csrf))
@@ -91,6 +104,37 @@ impl Target {
             back: self.page(),
         }
     }
+
+    fn ask_remove(&self) -> Confirm {
+        let mut body = "It leaves every list, and its open incidents are resolved. Its history stays. ".to_string();
+        if !self.probe {
+            body.push_str("Nothing is installed on it, so there is nothing to uninstall.");
+        } else if !self.joined {
+            body.push_str("It never joined, and its join command stops working.");
+        } else {
+            body.push_str("Its probe is cut off now, but this uninstalls nothing on the machine. ");
+            body.push_str(match (self.kind.as_str(), self.access.as_str()) {
+                ("windows", _) => "Rackhand has no uninstall command for Windows yet.",
+                (_, "managed") => "To uninstall it there too, run the unenroll runbook on it first.",
+                _ => "The next page has the command that does.",
+            });
+        }
+        match self.guests {
+            0 => {}
+            1 => body.push_str(" One machine is bound to it as its Proxmox host, and that binding ends."),
+            n => {
+                body.push_str(&format!(" {n} machines are bound to it as their Proxmox host, and those bindings end."))
+            }
+        }
+        Confirm {
+            title: format!("Remove {}?", self.name),
+            body,
+            action: format!("{}/remove", self.page()),
+            keep: "Keep it",
+            does: format!("Remove {}", self.name),
+            back: self.page(),
+        }
+    }
 }
 
 /// The systems the install commands know; a hypervisor is a Linux machine to them.
@@ -102,6 +146,16 @@ fn refusal(why: &MachineRefusal) -> String {
     match why {
         MachineRefusal::Removed => "This machine was removed.".into(),
         MachineRefusal::NoProbe => "This machine has no probe, so it has no join command.".into(),
+        MachineRefusal::Job(name) => format!("A job is running on it ({name}). Wait for it to end."),
+        MachineRefusal::Step(name) => {
+            format!("A step of the job {name} is still running on it, though the job timed out. Wait for it to end.")
+        }
+        MachineRefusal::Quarantined => {
+            "It is quarantined. Release it first; its saved firewall settings would be lost.".into()
+        }
+        MachineRefusal::Guest(name) => {
+            format!("Its guest {name} is quarantined or has a running job, and the hub reaches that guest through it.")
+        }
         other => format!("Not done: {other}."),
     }
 }
@@ -131,6 +185,13 @@ fn target(web: &Web, ctx: &Ctx) -> Result<Target, Box<Response<Body>>> {
         Ok(found) => found.ok_or_else(unknown),
         Err(_) => Err(Box::new(status(StatusCode::INTERNAL_SERVER_ERROR, "The database couldn't be read"))),
     }
+}
+
+/// For a change to a machine that was removed: it is refused, on the machine's page.
+pub(super) fn removed(web: &Web, ctx: &Ctx) -> Option<Response<Body>> {
+    let machine = target(web, ctx).ok()?;
+    machine.removed_at?;
+    Some(show_machine(web, ctx, &machine.id, StatusCode::CONFLICT, Some(&refusal(&MachineRefusal::Removed))))
 }
 
 async fn audit(web: &Web, actor: &str, action: &str, id: &str, data: serde_json::Value) {
@@ -169,6 +230,51 @@ pub(super) async fn rejoin(web: &Web, ctx: &Ctx) -> Response<Body> {
                It keeps its history here."
                 .into(),
         back: (machine.page(), format!("Back to {}", machine.name)),
+    };
+    super::html(StatusCode::OK, askama::Template::render(&page))
+}
+
+/// Removes the machine (D235), and says what is left to do on it.
+pub(super) async fn remove(web: &Web, ctx: &Ctx) -> Response<Body> {
+    let Some(user) = &ctx.user else { return redirect("/sign-in") };
+    let machine = match target(web, ctx) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
+    let Some(registry) = web.0.registry.as_ref() else {
+        return show_machine(web, ctx, &machine.id, StatusCode::SERVICE_UNAVAILABLE, Some(NOT_READY));
+    };
+    let fresh = step_up::fresh(&web.0.db, user.step_up_at, ctx.now_ms);
+    if let Err(e) = registry.remove_machine(&machine.id, fresh, ctx.now_ms).await {
+        return refused(web, ctx, &machine, "remove", e);
+    }
+    let data = serde_json::json!({ "name": machine.name, "site": machine.site });
+    audit(web, &user.name, "machine.removed", &machine.id, data).await;
+    if let Some(incidents) = &web.0.incidents {
+        // the next evaluation does it again, so a failure here only delays it
+        if let Err(e) = incidents.resolve_removed(ctx.now_ms).await {
+            tracing::error!(error = %e, "incidents of a removed machine");
+        }
+    }
+    let installed = machine.probe && machine.joined;
+    let windows = machine.kind == "windows";
+    let mut lines = Vec::new();
+    if installed && !windows {
+        let command = "/usr/local/lib/rackhand/rackhand-probe uninstall";
+        lines.push(("To uninstall Rackhand there, as root on the machine".to_string(), command.to_string()));
+    }
+    let left = match (installed, windows) {
+        (false, _) => "",
+        (true, false) => " Until you uninstall it there, its probe keeps trying to connect, and is refused.",
+        (true, true) => {
+            " Rackhand has no uninstall command for Windows yet, so its services stay there; the hub refuses its probe."
+        }
+    };
+    let page = super::add::AddDone {
+        shell: Shell::at(web, ctx, &format!("{} was removed", machine.name), &format!("/sites/{}", machine.site)),
+        lines,
+        note: format!("Its jobs, incidents and audit entries stay, and its name can be used again.{left}"),
+        back: (format!("/sites/{}", machine.site), format!("Back to {}", machine.site)),
     };
     super::html(StatusCode::OK, askama::Template::render(&page))
 }

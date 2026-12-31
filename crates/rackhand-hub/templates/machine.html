@@ -3,12 +3,15 @@
 {{ confirm|safe }}
 <div class="page-head"><div><h1>{{ name }}</h1><p class="lede">{{ crate::web::ui::word(kind) }} at <a href="/sites/{{ site }}">{{ site }}</a>.{% if !last_seen.is_empty() %} Reported {{ last_seen }}.{% endif %}</p></div>{{ crate::web::ui::badge(health)|safe }}</div>
 {% if let Some(n) = notice %}{% include "notice.html" %}{% endif %}
+{% if let Some(at) = removed %}<div class="banner">{{ crate::web::ui::icon("block")|safe }}<div><b>Removed</b> {{ at|safe }}. This page is its history; nothing more can be done with it here.</div></div>{% endif %}
 {% if let Some(since) = silent_since %}<div class="banner">{{ crate::web::ui::icon("cloud_off")|safe }}<div><b>Probe silent since</b> {{ since|safe }}</div></div>{% endif %}
 <div class="cols facts"><div class="stack">
 <section class="card"><h2>Machine</h2><dl class="kv"><dt>State</dt><dd>{{ crate::web::ui::word(state) }}</dd><dt>System</dt><dd>{{ crate::web::pages::shown(os) }}</dd><dt>Access</dt><dd>{{ access }}{% if let Some(to) = change_to %} <form class="inline" method="post" action="/machines/{{ id }}/level"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="access" value="{{ to }}"><button type="submit" class="btn">Change to {{ to }}</button></form>{% endif %}</dd><dt>Capture</dt><dd>{{ capture }}</dd>{% if let Some(q) = quarantine %}<dt>Quarantine</dt><dd>{{ crate::web::ui::word(q.state) }}. {{ q.by }}.</dd>{% endif %}<dt>Policy</dt><dd>{% if policy.is_empty() %}None{% else %}{{ policy }}{% endif %}</dd>
 {% if let Some(b) = binding %}<dt>Guest binding</dt><dd>{{ b.state }}</dd>{% for g in b.guests %}<dt>Proxmox guest</dt><dd>{{ g.0 }}{% if b.state != "confirmed" && can_confirm %} <a class="btn" href="/machines/{{ id }}?confirm=guest:{{ g.1|urlencode }}">Confirm</a>{% endif %}</dd>{% endfor %}{% endif %}</dl></section>
 <section class="card"><h2>Updates</h2>{% if let Some(u) = updates %}<dl class="kv"><dt>Pending</dt><dd>{{ u.summary }}</dd>{% if u.reboot_required %}<dt>Reboot</dt><dd>Reboot required</dd>{% endif %}{% if !u.packages.is_empty() %}<dt>Packages</dt><dd>{{ u.packages }}</dd>{% endif %}</dl>{% else %}<p class="hint">Updates not reported yet</p>{% endif %}</section>
-{% if rejoin %}<section class="card"><h2>Join command</h2><p class="hint">A new one, when the last ran out or got into the wrong hands, or the machine was installed anew. It ends every earlier one.</p><a class="btn" href="/machines/{{ id }}?confirm=rejoin">New join command</a></section>
+{% if rejoin %}<section class="card"><h2>Join command</h2><p class="hint">A new one, when the last ran out or got into the wrong hands, or the machine was installed anew. It ends every earlier one.</p><a class="btn" href="/machines/{{ id }}?confirm=rejoin">New join command</a>
+<div class="zone"><h3>Remove {{ name }}</h3><p>Takes it off this hub. Its history stays.</p><a class="btn danger" href="/machines/{{ id }}?confirm=remove">Remove</a></div></section>
+{% else if remove %}<section class="card"><h2>Remove {{ name }}</h2><p class="hint">Takes it off this hub. Its history stays.</p><a class="btn danger" href="/machines/{{ id }}?confirm=remove">Remove</a></section>
 {% endif %}</div>
 <div class="stack">
 <section class="card"><h2>Last hour</h2><div hx-get="/machines/{{ id }}/vitals" hx-trigger="load, every 15s"><p class="hint">Loading vitals</p></div></section>

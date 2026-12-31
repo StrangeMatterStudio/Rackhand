@@ -53,6 +53,10 @@ struct MachinePage {
     csrf: String,
     /// Whether the admin may ask for a new join command.
     rejoin: bool,
+    /// Whether the admin may remove it.
+    remove: bool,
+    /// When it was removed (D235): the page is its history then, and offers nothing.
+    removed: Option<String>,
     /// What went wrong with one of its buttons.
     notice: Option<String>,
     id: String,
@@ -292,7 +296,10 @@ pub(super) fn show_machine(web: &Web, ctx: &Ctx, id: &str, code: StatusCode, not
     });
     let row =
         super::overview::machines(web, ctx.now_ms, None).ok().and_then(|all| all.into_iter().find(|m| m.id == id));
-    let can_confirm = ctx.user.as_ref().is_some_and(|u| allowed(u.role, Permission::ConfirmBinding));
+    let machine = super::machine_controls::find(web, &id).ok().flatten();
+    let removed = machine.as_ref().and_then(|m| m.removed_at);
+    let can_confirm =
+        removed.is_none() && ctx.user.as_ref().is_some_and(|u| allowed(u.role, Permission::ConfirmBinding));
     let asked = ui::asked(ctx, "confirm").and_then(|c| c.strip_prefix("guest:"));
     let confirm = binding
         .as_ref()
@@ -300,13 +307,16 @@ pub(super) fn show_machine(web: &Web, ctx: &Ctx, id: &str, code: StatusCode, not
         .and_then(|b| b.guests.iter().find(|g| Some(g.1.as_str()) == asked))
         .map(|g| binding_dialog(&ctx.csrf, &id, g));
     let admin = ctx.user.as_ref().is_some_and(|u| allowed(u.role, Permission::Administer));
-    let controls = super::machine_controls::find(web, &id).ok().flatten().filter(|_| admin);
+    let controls = machine.filter(|_| admin && removed.is_none());
     let confirm = confirm.or_else(|| controls.as_ref().and_then(|c| c.dialog(ctx))).unwrap_or_default();
     // cut off, and waiting for its new join command
     let waiting = state == "revoked" && row.as_ref().is_some_and(|r| r.health == "pending");
     let page = MachinePage {
         shell: Shell::at(web, ctx, &name, &format!("/machines/{id}")),
-        health: row.as_ref().map(|r| r.health.clone()).unwrap_or_else(|| "ok".into()),
+        health: row
+            .as_ref()
+            .map(|r| r.health.clone())
+            .unwrap_or_else(|| if removed.is_some() { "revoked".into() } else { "ok".into() }),
         last_seen: row.as_ref().map(|r| r.last_seen.clone()).unwrap_or_default(),
         policy: row.as_ref().map(|r| r.policy.clone()).unwrap_or_default(),
         confirm,
@@ -316,6 +326,8 @@ pub(super) fn show_machine(web: &Web, ctx: &Ctx, id: &str, code: StatusCode, not
         } else {
             "monitor"
         }),
+        remove: controls.is_some(),
+        removed: removed.map(when),
         rejoin: controls.as_ref().is_some_and(|c| c.takes_a_command()),
         csrf: ctx.csrf.clone(),
         notice: notice.map(str::to_string),
@@ -326,7 +338,11 @@ pub(super) fn show_machine(web: &Web, ctx: &Ctx, id: &str, code: StatusCode, not
         kind,
         os,
         access,
-        state: if waiting { "pending".into() } else { state },
+        state: match removed {
+            Some(_) => "removed".into(),
+            None if waiting => "pending".into(),
+            None => state,
+        },
         capture: capture(&caps),
         incidents,
         services,
