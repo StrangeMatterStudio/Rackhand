@@ -183,3 +183,38 @@ async fn judged_when_either_the_report_or_the_guest_list_arrives() {
     b2.reported(GUEST, vec!["BC:24:11:00:00:C8".into()], T0 + 6).await.unwrap();
     assert_eq!(binding(&db2).1, "mismatch");
 }
+
+/// D235: a removed host's guests are forgotten, also when its last poll ends after the removal, and nobody can confirm a
+/// binding to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_hosts_guests_are_forgotten() {
+    let (db, bindings) = env("removed").await;
+    let macs = || vec!["bc:24:11:82:f7:1a".to_string()];
+    bindings.host_guests(HOST, guests(), T0).await.unwrap();
+    bindings.reported(GUEST, macs(), T0).await.unwrap();
+    let state = || bindings.current(GUEST).unwrap().unwrap();
+    let (Some(reference), proposed) = state() else { panic!("{:?}", state()) };
+    assert_eq!(proposed, "proposed");
+    bindings.seen().insert(GUEST.into(), reference.clone());
+    let cmd = rackhand_store::RemoveMachine { id: HOST.into(), now_ms: T0, stepped_up: true, secrets: vec![] };
+    db.writer().send(WriteCmd::RemoveMachine(cmd)).await.unwrap();
+    assert_eq!(state(), (None, "none".into()), "the removal unbound it");
+    bindings.reported(GUEST, macs(), T0 + 1).await.unwrap();
+    bindings.host_guests(HOST, guests(), T0 + 2).await.unwrap();
+    assert_eq!(state(), (None, "none".into()));
+    assert_eq!(bindings.looks_like(GUEST), None);
+    assert!(!bindings.confirm(GUEST, &reference, "admin", T0 + 3).await.unwrap());
+    // a removed guest's last report stops nobody else's
+    let again = "01JD0000000000000000000009";
+    let copy =
+        "INSERT INTO machines (id, site_id, name, kind, state) VALUES (?1, 's1', 'pve', 'hypervisor', 'enrolled')";
+    let path: String = db
+        .readers()
+        .with(|c| c.query_row("SELECT file FROM pragma_database_list WHERE name = 'main'", [], |r| r.get(0)))
+        .unwrap();
+    rusqlite::Connection::open(path).unwrap().execute(copy, [again]).unwrap();
+    let cmd = rackhand_store::RemoveMachine { id: GUEST.into(), now_ms: T0, stepped_up: true, secrets: vec![] };
+    db.writer().send(WriteCmd::RemoveMachine(cmd)).await.unwrap();
+    let mine: Vec<GuestMacs> = guests().into_iter().map(|g| GuestMacs { host: again.into(), ..g }).collect();
+    bindings.host_guests(again, mine, T0 + 4).await.unwrap();
+}

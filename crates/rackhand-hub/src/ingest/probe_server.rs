@@ -17,7 +17,7 @@ use rackhand_proto::probe::{
 };
 use rackhand_store::ids::now_ms;
 use std::sync::atomic::{AtomicI64, Ordering};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::registry::identity::{Entry, Identities};
 
@@ -102,6 +102,8 @@ pub struct ProbeServer {
     bindings: Option<Arc<crate::registry::guest_binding::GuestBindings>>,
     /// Told the machine id of each accepted Hello (the hub's SSH test follows a managed machine's first report).
     greeted: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// The endpoint ids the Registry cuts off, each once its row says so.
+    revocations: Option<broadcast::Sender<EndpointId>>,
 }
 
 /// How a connection ends.
@@ -121,6 +123,7 @@ impl ProbeServer {
             addresses: Arc::default(),
             bindings: None,
             greeted: None,
+            revocations: None,
         }
     }
 
@@ -133,6 +136,12 @@ impl ProbeServer {
     /// Tells `greeted` the machine id of each accepted Hello.
     pub fn with_greeted(mut self, greeted: tokio::sync::mpsc::UnboundedSender<String>) -> ProbeServer {
         self.greeted = Some(greeted);
+        self
+    }
+
+    /// Closes the open connection of each endpoint id the Registry cuts off.
+    pub fn with_revocations(mut self, revocations: broadcast::Sender<EndpointId>) -> ProbeServer {
+        self.revocations = Some(revocations);
         self
     }
 
@@ -180,8 +189,16 @@ impl ProbeServer {
     }
 
     pub async fn serve(&self, conn: Connection) {
+        // beside the session, which a peer can hold up, and listening before the session looks the machine up
+        let watch = self
+            .revocations
+            .as_ref()
+            .map(|r| tokio::spawn(close_when_cut_off(r.subscribe(), self.directory.clone(), conn.clone())));
         if let End::Close(code) = self.session(&conn).await {
             close(&conn, code);
+        }
+        if let Some(watch) = watch {
+            watch.abort();
         }
     }
 
@@ -327,6 +344,29 @@ impl ProbeServer {
         }
         drop(probes);
         end
+    }
+}
+
+/// Closes the connection when its endpoint id is cut off.
+async fn close_when_cut_off(
+    mut revocations: broadcast::Receiver<EndpointId>,
+    directory: Arc<dyn ProbeDirectory>,
+    conn: Connection,
+) {
+    let me = conn.remote_id();
+    loop {
+        let code = match revocations.recv().await {
+            Ok(id) if id == me => CloseCode::Revoked,
+            Ok(_) => continue,
+            // It may have been among the missed ones. `0x13` ends a probe for good and this look can fail, so it closes
+            // with a code after which the probe connects again, and admission then answers a revoked one with `0x13`.
+            Err(broadcast::error::RecvError::Lagged(_)) => CloseCode::IdentityMismatch,
+            Err(broadcast::error::RecvError::Closed) => return,
+        };
+        if directory.machine_of(&me).is_none() {
+            close(&conn, code);
+            return;
+        }
     }
 }
 

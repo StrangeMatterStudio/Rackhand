@@ -106,7 +106,8 @@ pub(crate) fn resolve_machine(db: &Db, name: &str) -> Result<String, ToolError> 
     db.readers()
         .with(|c| {
             c.query_row(
-                "SELECT m.id FROM machines m JOIN sites s ON s.id = m.site_id WHERE m.id = ?1 OR s.name || '/' || m.name = ?1",
+                "SELECT m.id FROM machines m JOIN sites s ON s.id = m.site_id
+                 WHERE m.removed_at IS NULL AND (m.id = ?1 OR s.name || '/' || m.name = ?1)",
                 [name],
                 |r| r.get(0),
             )
@@ -187,7 +188,8 @@ fn machines(db: &Db, site: Option<&str>, want: Option<&str>) -> Result<Value, To
     let sql = "SELECT m.id, m.name, s.name, m.kind, m.os, m.access, m.state, m.quarantine,
                       (SELECT max(CASE severity WHEN 'critical' THEN 2 WHEN 'warning' THEN 1 ELSE 0 END)
                        FROM incidents i WHERE i.machine_id = m.id AND i.state != 'resolved')
-               FROM machines m JOIN sites s ON s.id = m.site_id WHERE (?1 IS NULL OR s.name = ?1) ORDER BY s.name, m.name";
+               FROM machines m JOIN sites s ON s.id = m.site_id 
+               WHERE m.removed_at IS NULL AND (?1 IS NULL OR s.name = ?1) ORDER BY s.name, m.name";
     let all = rows(db, sql, &[&site], |r| {
         let worst: Option<i64> = r.get(8)?;
         let worst = match worst {

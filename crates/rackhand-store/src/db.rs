@@ -9,7 +9,7 @@ use crate::reader::ReadPool;
 use crate::writer::StoreWriter;
 
 /// The schema version this binary writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 const BASELINE: &str = include_str!("schema.sql");
 
 /// A column added by an upgrade: table, column, declaration.
@@ -20,6 +20,8 @@ type Column = (&'static str, &'static str, &'static str);
 const UPGRADES: &[(i64, &[Column])] = &[
     // 2: a linked hub's addresses and relays, so that a hub can dial a peer (7.3.4)
     (2, &[("peers", "addrs", "TEXT NOT NULL DEFAULT '[]'"), ("peers", "relays", "TEXT NOT NULL DEFAULT '[]'")]),
+    // 3: removed machines, and the endpoint ids a machine was cut off with (7.3.12, D235, D236)
+    (3, &[("machines", "removed_at", "INTEGER"), ("machines", "retired_endpoints", "TEXT NOT NULL DEFAULT '[]'")]),
 ];
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {

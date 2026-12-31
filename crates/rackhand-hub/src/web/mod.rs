@@ -78,6 +78,8 @@ struct Inner {
     oidc_flows: Mutex<HashMap<String, auth::oidc::Flow>>,
     library: Option<crate::library::items::Library>,
     ingest: Option<crate::ingest::Ingest>,
+    /// Incidents, to resolve a removed machine's at once.
+    incidents: Option<crate::incidents::Incidents>,
     /// The threat lists and GeoIP, for the Security page's freshness.
     intel: Option<crate::intel::Intel>,
     /// The assistant, for Resume job and the operators that are connected.
@@ -141,6 +143,7 @@ impl Web {
             oidc_flows: Mutex::new(HashMap::new()),
             library: None,
             ingest: None,
+            incidents: None,
             intel: None,
             assist: None,
             notify: None,
@@ -165,6 +168,14 @@ impl Web {
     pub fn with_ingest(mut self, ingest: crate::ingest::Ingest) -> Web {
         if let Some(inner) = Arc::get_mut(&mut self.0) {
             inner.ingest = Some(ingest);
+        }
+        self
+    }
+
+    /// Incidents, for what is open about a machine that is removed; before the router is built.
+    pub fn with_incidents(mut self, incidents: crate::incidents::Incidents) -> Web {
+        if let Some(inner) = Arc::get_mut(&mut self.0) {
+            inner.incidents = Some(incidents);
         }
         self
     }

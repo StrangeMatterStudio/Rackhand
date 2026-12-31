@@ -171,8 +171,12 @@ impl Incidents {
     }
 
     /// Opens an incident, or reopens the same dedupe key's incident if it was resolved within 30 minutes. An
-    /// unresolved one is left as it is. A new incident a silence covers isn't opened: returns `None` then.
+    /// unresolved one is left as it is. A new incident a silence covers isn't opened, nor any of a removed machine:
+    /// returns `None` then.
     pub(crate) async fn open(&self, o: Opening, now_ms: i64) -> Result<Option<IncidentRow>, IncidentsError> {
+        if o.machine_id.as_deref().map_or(Ok(false), |m| self.machine_removed(m))? {
+            return Ok(None);
+        }
         let existing = by_key(&self.inner.db, &o.dedupe_key)?;
         if let Some(inc) = existing.clone().filter(|i| i.state != State::Resolved) {
             // still open (a rule's state was lost in a restart): keep it, at the severity now matching
@@ -241,6 +245,30 @@ impl Incidents {
         inc.resolved_at = Some(now_ms);
         inc.resolved_by = Some(by.into());
         self.write(&inc, "resolved", serde_json::json!({ "by": by }), now_ms).await
+    }
+
+    pub(crate) fn machine_removed(&self, id: &str) -> rusqlite::Result<bool> {
+        self.inner.db.readers().with(|c| {
+            c.query_row("SELECT EXISTS (SELECT 1 FROM machines WHERE id = ?1 AND removed_at IS NOT NULL)", [id], |r| {
+                r.get(0)
+            })
+        })
+    }
+
+    /// Resolves what is still open about machines that were removed (D235): right after a removal, and at every
+    /// evaluation for one the hub stopped in the middle of.
+    pub async fn resolve_removed(&self, now_ms: i64) -> Result<(), IncidentsError> {
+        let left: Vec<String> = self.inner.db.readers().with(|c| {
+            let mut s = c.prepare(
+                "SELECT i.id FROM incidents i JOIN machines m ON m.id = i.machine_id
+                 WHERE i.state != 'resolved' AND m.removed_at IS NOT NULL",
+            )?;
+            s.query_map([], |r| r.get(0))?.collect()
+        })?;
+        for id in left {
+            self.resolve(by_id(&self.inner.db, &id)?, "machine removed", now_ms).await?;
+        }
+        Ok(())
     }
 
     /// A person resolves an incident (the only way an event incident resolves at levels 0 and 1).

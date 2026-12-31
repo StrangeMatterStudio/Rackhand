@@ -87,6 +87,8 @@ enum JoinError {
   JOIN_ERROR_RATE_LIMITED = 5;
   JOIN_ERROR_INVALID = 6;
   JOIN_ERROR_UNSUPPORTED = 7;
+  // the machine's key was cut off; the token is still good for another key
+  JOIN_ERROR_KEY_RETIRED = 8;
 }
 
 message JoinFailed {

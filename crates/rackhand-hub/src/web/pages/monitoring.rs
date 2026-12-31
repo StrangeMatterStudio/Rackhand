@@ -51,6 +51,12 @@ struct MachinePage {
     /// The level the admin may change it to, and the form's token.
     change_to: Option<&'static str>,
     csrf: String,
+    /// Whether the admin may ask for a new join command.
+    rejoin: bool,
+    /// Whether the admin may remove it.
+    remove: bool,
+    /// When it was removed (D235): the page is its history then, and offers nothing.
+    removed: Option<String>,
     /// What went wrong with one of its buttons.
     notice: Option<String>,
     id: String,
@@ -290,26 +296,39 @@ pub(super) fn show_machine(web: &Web, ctx: &Ctx, id: &str, code: StatusCode, not
     });
     let row =
         super::overview::machines(web, ctx.now_ms, None).ok().and_then(|all| all.into_iter().find(|m| m.id == id));
-    let can_confirm = ctx.user.as_ref().is_some_and(|u| allowed(u.role, Permission::ConfirmBinding));
+    let machine = super::machine_controls::find(web, &id).ok().flatten();
+    let removed = machine.as_ref().and_then(|m| m.removed_at);
+    let can_confirm =
+        removed.is_none() && ctx.user.as_ref().is_some_and(|u| allowed(u.role, Permission::ConfirmBinding));
     let asked = ui::asked(ctx, "confirm").and_then(|c| c.strip_prefix("guest:"));
     let confirm = binding
         .as_ref()
         .filter(|_| can_confirm)
         .and_then(|b| b.guests.iter().find(|g| Some(g.1.as_str()) == asked))
-        .map(|g| binding_dialog(&ctx.csrf, &id, g))
-        .unwrap_or_default();
+        .map(|g| binding_dialog(&ctx.csrf, &id, g));
+    let admin = ctx.user.as_ref().is_some_and(|u| allowed(u.role, Permission::Administer));
+    let controls = machine.filter(|_| admin && removed.is_none());
+    let confirm = confirm.or_else(|| controls.as_ref().and_then(|c| c.dialog(ctx))).unwrap_or_default();
+    // cut off, and waiting for its new join command
+    let waiting = state == "revoked" && row.as_ref().is_some_and(|r| r.health == "pending");
     let page = MachinePage {
         shell: Shell::at(web, ctx, &name, &format!("/machines/{id}")),
-        health: row.as_ref().map(|r| r.health.clone()).unwrap_or_else(|| "ok".into()),
+        health: row
+            .as_ref()
+            .map(|r| r.health.clone())
+            .unwrap_or_else(|| if removed.is_some() { "revoked".into() } else { "ok".into() }),
         last_seen: row.as_ref().map(|r| r.last_seen.clone()).unwrap_or_default(),
         policy: row.as_ref().map(|r| r.policy.clone()).unwrap_or_default(),
         confirm,
         can_confirm,
-        change_to: ctx
-            .user
-            .as_ref()
-            .filter(|u| allowed(u.role, Permission::Administer) && state == "enrolled" && kind != "appliance")
-            .map(|_| if access == "monitor" { "managed" } else { "monitor" }),
+        change_to: (admin && state == "enrolled" && kind != "appliance").then_some(if access == "monitor" {
+            "managed"
+        } else {
+            "monitor"
+        }),
+        remove: controls.is_some(),
+        removed: removed.map(when),
+        rejoin: controls.as_ref().is_some_and(|c| c.takes_a_command()),
         csrf: ctx.csrf.clone(),
         notice: notice.map(str::to_string),
         silent_since: silent_since(web, &id),
@@ -319,7 +338,11 @@ pub(super) fn show_machine(web: &Web, ctx: &Ctx, id: &str, code: StatusCode, not
         kind,
         os,
         access,
-        state,
+        state: match removed {
+            Some(_) => "removed".into(),
+            None if waiting => "pending".into(),
+            None => state,
+        },
         capture: capture(&caps),
         incidents,
         services,
@@ -503,6 +526,10 @@ pub(super) fn incident(web: &Web, ctx: &Ctx) -> Response<Body> {
 #[template(path = "site.html")]
 struct SitePage {
     shell: Shell,
+    /// Where adding a machine here starts, offered to an admin at this hub's own site; empty otherwise.
+    add: String,
+    /// What an empty list says, which offers the same.
+    empty: String,
     q: String,
     machines: Vec<super::overview::MachineRow>,
 }
@@ -526,7 +553,13 @@ pub(super) fn site(web: &Web, ctx: &Ctx) -> Response<Body> {
             let machines = super::overview::machines(web, ctx.now_ms, Some(&id)).unwrap_or_default();
             let machines = machines.into_iter().filter(|m| m.matches(&q)).collect();
             let shell = Shell::at(web, ctx, &name, &format!("/sites/{name}"));
-            html(StatusCode::OK, SitePage { shell, q, machines }.render())
+            let adds = shell.adds && super::add::local_site(web).is_some_and(|local| local == id);
+            let add = if adds { format!("/add?add=machine&from=/sites/{name}") } else { String::new() };
+            let mut empty = String::from("No machines at this site yet.");
+            if adds {
+                empty += &format!(" <a href=\"{}\">Add a machine</a>", ui::escape(&add));
+            }
+            html(StatusCode::OK, SitePage { shell, add, empty, q, machines }.render())
         }
         Ok(None) => super::peers::site(web, ctx, key).unwrap_or_else(|| status(StatusCode::NOT_FOUND, "No such site")),
         Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR, "The database couldn't be read"),

@@ -612,3 +612,17 @@ async fn a_peer_link_reports_the_path_it_uses() {
     let path = peer.path(true);
     assert_eq!((path.label, path.detail), ("direct", None));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_machine_is_unknown_to_a_linked_hub() {
+    let env = env("removed").await;
+    let beta = link(&env, &env.beta).await;
+    let vitals = VitalsQuery { machine: ulid_bytes(MACHINE), metric: "cpu.busy_pct".into(), ..Default::default() };
+    let vitals = PeerQuery { kind: Some(peer_query::Kind::Vitals(vitals)) };
+    assert!(denied(&beta.query(&query_machine()).await.unwrap()).is_none());
+    assert!(denied(&beta.query(&vitals).await.unwrap()).is_none());
+    let cmd = rackhand_store::RemoveMachine { id: MACHINE.into(), now_ms: 1, stepped_up: true, secrets: vec![] };
+    env.db.writer().send(WriteCmd::RemoveMachine(cmd)).await.unwrap();
+    assert_eq!(denied(&beta.query(&query_machine()).await.unwrap()), Some("no such machine"));
+    assert_eq!(denied(&beta.query(&vitals).await.unwrap()), Some("no such machine"));
+}

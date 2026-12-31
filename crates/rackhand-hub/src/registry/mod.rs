@@ -19,6 +19,7 @@ use std::sync::Arc;
 use iroh::EndpointId;
 use rackhand_net::registry::{Admission, MemoryRegistry, Registry as Admit};
 use rackhand_store::{Db, StoreError};
+use tokio::sync::broadcast;
 
 use tokens::{IssueError, TokenKind};
 
@@ -38,12 +39,22 @@ pub enum RegistryError {
 pub struct Registry {
     db: Arc<Db>,
     admission: MemoryRegistry,
+    /// Tells the servers of open connections which endpoint ids were cut off.
+    revocations: broadcast::Sender<EndpointId>,
+    /// Held by a machine's join from its read of the row to its admission, and by what cuts a machine off, so that a join
+    /// answered just before a removal isn't admitted just after it.
+    pub(crate) cutting: tokio::sync::Mutex<()>,
 }
 
 impl Registry {
     /// Loads admission from the tables: enrolled machines, and devices, operators and peers not revoked.
     pub fn load(db: Arc<Db>) -> Result<Arc<Registry>, RegistryError> {
-        let registry = Registry { db, admission: MemoryRegistry::default() };
+        let registry = Registry {
+            db,
+            admission: MemoryRegistry::default(),
+            revocations: broadcast::Sender::new(64),
+            cutting: tokio::sync::Mutex::new(()),
+        };
         let queries: [(&str, TokenKind); 4] = [
             (
                 "SELECT probe_endpoint_id, state = 'revoked' FROM machines WHERE probe_endpoint_id IS NOT NULL",
@@ -80,9 +91,16 @@ impl Registry {
         }
     }
 
-    /// Removes the id from every ALPN; its next connection is closed with `0x13`.
+    /// Removes the id from every ALPN; its open probe connection and its next one are closed with `0x13`. What says that
+    /// the id is revoked is written before this is called.
     pub fn revoke(&self, id: EndpointId) {
         self.admission.revoke(id);
+        let _ = self.revocations.send(id); // no connection is open
+    }
+
+    /// Every id passed to [`Registry::revoke`], for the servers that hold connections open.
+    pub fn revocations(&self) -> broadcast::Sender<EndpointId> {
+        self.revocations.clone()
     }
 }
 

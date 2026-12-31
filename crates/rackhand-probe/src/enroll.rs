@@ -186,8 +186,24 @@ pub fn probe_toml(ticket: &Ticket, joined: &MachineJoined, mode: ProbeMode) -> R
     ))
 }
 
+/// Why a join failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum JoinFailure {
+    /// The hub cut this machine's key off; the token is still good for another one.
+    #[error("the hub cut this machine's key off: {0}")]
+    KeyRetired(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<String> for JoinFailure {
+    fn from(e: String) -> JoinFailure {
+        JoinFailure::Other(e)
+    }
+}
+
 /// One join over `rackhand/join/1`.
-pub async fn join(endpoint: &iroh::Endpoint, req: &Request, ssh_dir: &Path) -> Result<MachineJoined, String> {
+pub async fn join(endpoint: &iroh::Endpoint, req: &Request, ssh_dir: &Path) -> Result<MachineJoined, JoinFailure> {
     let hub_id = iroh::EndpointId::from_bytes(&req.ticket.hub_id).map_err(|e| format!("hub id: {e}"))?;
     let mut addr = iroh::EndpointAddr::new(hub_id);
     for a in &req.ticket.addrs {
@@ -217,23 +233,60 @@ pub async fn join(endpoint: &iroh::Endpoint, req: &Request, ssh_dir: &Path) -> R
     let response = JoinResponse::decode(body.as_slice()).map_err(|e| e.to_string())?;
     match response.kind {
         Some(Resp::Machine(m)) => Ok(m),
+        Some(Resp::Error(f)) if f.code == JoinError::KeyRetired as i32 => Err(JoinFailure::KeyRetired(f.message)),
         Some(Resp::Error(f)) => {
             let code = JoinError::try_from(f.code).map(|c| c.as_str_name()).unwrap_or("JOIN_ERROR_UNSPECIFIED");
-            Err(format!("the hub refused the join ({code}): {}", f.message))
+            Err(format!("the hub refused the join ({code}): {}", f.message).into())
         }
-        _ => Err("the hub answered something other than a machine join".into()),
+        _ => Err("the hub answered something other than a machine join".to_string().into()),
     }
+}
+
+/// One join as `key`.
+async fn join_as(key: iroh::SecretKey, req: &Request, paths: &Paths) -> Result<MachineJoined, JoinFailure> {
+    let relays = rackhand_net::relays::RelayConfig { relays: req.ticket.relays.clone(), ..Default::default() };
+    let config = rackhand_net::endpoint::EndpointConfig { relays, alpns: Vec::new(), bind: None };
+    let endpoint = rackhand_net::endpoint::bind(key, &config).await.map_err(|e| e.to_string())?;
+    let joined = join(&endpoint, req, &paths.ssh_dir).await;
+    endpoint.close().await;
+    joined
+}
+
+/// The join with the machine's key, or with a new one if the hub cut that off (D236). The new key waits beside the old
+/// one until the hub has taken it, so a failed join changes nothing and a stop in between loses no key the hub knows.
+async fn join_with_a_good_key(req: &Request, paths: &Paths) -> Result<MachineJoined, JoinFailure> {
+    let key_path = paths.data_dir.join("node.key");
+    let load = |p: &Path| rackhand_net::key::load_or_create(p).map_err(|e| format!("{}: {e}", p.display()));
+    match join_as(load(&key_path)?, req, paths).await {
+        Err(JoinFailure::KeyRetired(_)) => {}
+        other => return other,
+    }
+    let new_path = paths.data_dir.join("node.key.new");
+    let discard = || std::fs::remove_file(&new_path).map_err(|e| format!("{}: {e}", new_path.display()));
+    // one left by an enrollment that stopped halfway is used again, unless it is damaged or was cut off as well
+    let mut joined = None;
+    if new_path.exists() {
+        match load(&new_path) {
+            Ok(key) => match join_as(key, req, paths).await {
+                Err(JoinFailure::KeyRetired(_)) => discard()?,
+                other => joined = Some(other?),
+            },
+            Err(_) => discard()?,
+        }
+    }
+    let joined = match joined {
+        Some(joined) => joined,
+        None => join_as(load(&new_path)?, req, paths).await?,
+    };
+    std::fs::rename(&new_path, &key_path).map_err(|e| format!("{}: {e}", key_path.display()))?;
+    #[cfg(unix)]
+    std::fs::File::open(&paths.data_dir).and_then(|d| d.sync_all()).map_err(|e| e.to_string())?;
+    Ok(joined)
 }
 
 /// The whole enrollment: the join, then the files it leaves.
 pub async fn enroll(req: &Request, paths: &Paths) -> Result<Enrolled, String> {
-    let key_path = paths.data_dir.join("node.key");
-    let key = rackhand_net::key::load_or_create(&key_path).map_err(|e| format!("{}: {e}", key_path.display()))?;
-    let relays = rackhand_net::relays::RelayConfig { relays: req.ticket.relays.clone(), ..Default::default() };
-    let config = rackhand_net::endpoint::EndpointConfig { relays, alpns: Vec::new(), bind: None };
-    let endpoint = rackhand_net::endpoint::bind(key, &config).await.map_err(|e| e.to_string())?;
-    let joined = join(&endpoint, req, &paths.ssh_dir).await?;
-    endpoint.close().await;
+    let joined = join_with_a_good_key(req, paths).await.map_err(|e| e.to_string())?;
     let toml = probe_toml(&req.ticket, &joined, req.mode)?;
     write_root_file(&paths.probe_toml, toml.as_bytes(), 0o644)?;
     let machine_id =

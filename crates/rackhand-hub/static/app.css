@@ -255,6 +255,7 @@ dialog > form:not(.d-f) { display: contents; }
 .d-b .field { max-width: none; }
 .d-f { display: flex; flex-wrap: wrap; gap: 8px; padding: 12px 18px; border-top: 1px solid var(--line); margin: 0; }
 .zone { margin: 20px -18px -18px; padding: 16px 18px; border-top: 1px solid var(--line); }
+.card > .zone { margin: 16px -18px 0; padding-bottom: 0; }
 .zone h3 { margin: 0 0 4px; font-size: 15px; }
 .zone p { margin: 0 0 10px; color: var(--muted); }
 .update-notice { position: fixed; z-index: 40; left: 50%; bottom: calc(16px + env(safe-area-inset-bottom, 0px)); translate: -50% 0; width: max-content; max-width: calc(100vw - 32px); display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 14px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--lift); animation: rise 0.2s ease; }
@@ -357,6 +358,7 @@ html[data-instant] *, html[data-instant] *::backdrop { animation: none !importan
   .d-f { display: grid; grid-template-columns: 1fr 1fr; padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px)); }
   .d-f > :only-child { grid-column: 1 / -1; }
   .zone { margin: 20px -16px -16px; padding: 16px; }
+  .card > .zone { margin: 16px -16px 0; padding-bottom: 0; }
   .zone .btn, .zone button { width: 100%; }
   .update-notice { left: 10px; right: 10px; translate: none; width: auto; max-width: none; }
 }

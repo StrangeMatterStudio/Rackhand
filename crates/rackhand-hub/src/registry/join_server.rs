@@ -77,6 +77,7 @@ impl From<StoreError> for Failure {
                 TokenRefusal::Expired => Failure::new(JoinError::Expired, "the token has expired"),
                 TokenRefusal::WrongKind => Failure::new(JoinError::WrongKind, "the token is for another kind of join"),
             },
+            StoreError::Refused(why) => Failure::new(JoinError::Invalid, why.to_string()),
             StoreError::Sqlite(rusqlite::Error::SqliteFailure(f, _))
                 if f.code == rusqlite::ErrorCode::ConstraintViolation =>
             {
@@ -286,18 +287,38 @@ impl JoinServer {
             .clone()
             .ok_or_else(|| Failure::new(JoinError::Invalid, "token without a machine"))?;
         let ulid: Ulid = machine_id.parse().map_err(|_| Failure::new(JoinError::Invalid, "token without a machine"))?;
+        // the token was looked at first, so only someone who has one learns this; it stays good for another key
+        if self.registry.endpoint_retired(&caller)? {
+            return Err(Failure::new(
+                JoinError::KeyRetired,
+                "this machine's key was cut off; run the install command again to join with a new key",
+            ));
+        }
+        let _held = self.registry.cutting.lock().await;
         let previous = self.registry.machine_endpoint(&machine_id)?;
+        let as_new = self.registry.joins_as_new(&machine_id)?;
         let facts = m.facts.unwrap_or_default();
         let os = format!("{} {}", facts.os_name, facts.os_version).trim().to_string();
         // The address SSH reaches it at (7.3.7): the IP a direct join came from. A machine whose address names its API
         // (a driver is attached) keeps it.
         let address = direct_ip(remote_key).filter(|_| !self.registry.machine_has_driver(&machine_id).unwrap_or(true));
-        let mut update = Registry::enroll_change(&machine_id, caller, access, mode, &os, previous.is_none(), now_ms);
+        let mut update = Registry::enroll_change(&machine_id, caller, access, mode, &os, as_new, now_ms);
         if let Some(ip) = address {
             update.set.insert("address", Value::Text(ip));
         }
-        self.commit(&token, TokenKind::Machine, now_ms, RegistryChange { updates: vec![update], ..Default::default() })
-            .await?;
+        // this join installs the hub's shared SSH keys, so the ones a rotation gave the machine no longer open it
+        let own_keys = if as_new { crate::ssh::keys::machine_secrets(&machine_id) } else { Vec::new() };
+        let writes = own_keys
+            .into_iter()
+            .map(|name| RowWrite::delete("secrets", [("name", Value::Text(name))].into_iter().collect()))
+            .collect();
+        self.commit(
+            &token,
+            TokenKind::Machine,
+            now_ms,
+            RegistryChange { writes, updates: vec![update], consume: None },
+        )
+        .await?;
         if let Some(old) = previous.filter(|p| *p != caller.to_string()).and_then(|p| p.parse::<EndpointId>().ok()) {
             self.registry.revoke(old);
         }

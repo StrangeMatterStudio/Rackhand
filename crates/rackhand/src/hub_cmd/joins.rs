@@ -387,7 +387,7 @@ pub fn spawn_enroll_tests(
 ) {
     let one = move |ingest: Ingest, test: Arc<EnrollTest>, machine: String, retry: bool| async move {
         // held until the result is recorded: a retry in between would test it again and record a second pass
-        let Some(_testing) = test.begin(&machine) else { return };
+        let Some(testing) = test.begin(&machine) else { return };
         // a retry chosen before the last result was recorded
         if retry && test.has_passed(&machine) {
             return;
@@ -399,7 +399,7 @@ pub fn spawn_enroll_tests(
             }
         }
         if outcome == Outcome::Passed {
-            if let Err(e) = test.passed(&machine).await {
+            if let Err(e) = test.passed(&machine, testing.endpoint.as_deref()).await {
                 tracing::error!(error = %e, %machine, "enrolling after the SSH test");
             }
         }

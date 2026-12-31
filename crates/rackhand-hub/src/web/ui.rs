@@ -362,7 +362,7 @@ pub(crate) struct Confirm {
     pub action: String,
     pub keep: &'static str,
     pub does: String,
-    pub back: &'static str,
+    pub back: String,
 }
 
 impl Confirm {
@@ -374,7 +374,7 @@ impl Confirm {
              <input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><a class=\"btn\" href=\"{back}\" data-close autofocus>{keep}</a>\
              <button type=\"submit\" class=\"danger\">{does}</button></form></dialog>",
             id = heading_id(&self.title),
-            back = escape(self.back),
+            back = escape(&self.back),
             title = escape(&self.title),
             body = escape(&self.body),
             action = escape(&self.action),

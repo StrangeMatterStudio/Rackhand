@@ -573,6 +573,9 @@ mod forms;
 #[path = "shell_tests.rs"]
 mod shell;
 
+#[path = "controls_tests.rs"]
+mod controls;
+
 mod settings {
     use super::*;
 
@@ -2315,6 +2318,20 @@ mod metrics {
         assert!(series.iter().all(|l| l.contains("site=\"") && l.contains("machine=\"m")), "{body}");
         assert!(body.contains("rackhand_disk_used_pct{site=\"home\",machine=\"m0\",mount=\"/\"} 40"), "{body}");
         assert!(body.contains("rackhand_cpu_busy_pct{site=\"home\",machine=\"m2\"} 1.5"), "{body}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_machines_series_are_left_out() {
+        let app = app_with_series("metrics-removed").await;
+        let cmd = rackhand_store::RemoveMachine {
+            id: "01JD0000000000000000000002".into(),
+            now_ms: 1,
+            stepped_up: true,
+            secrets: vec![],
+        };
+        app.db.writer().send(WriteCmd::RemoveMachine(cmd)).await.unwrap();
+        let body = text(send(&app.router, bearer(TOKEN)).await).await;
+        assert!(body.contains("machine=\"m0\"") && !body.contains("machine=\"m1"), "{body}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

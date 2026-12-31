@@ -165,7 +165,7 @@ fn machine_options(web: &Web) -> forms::Groups {
         .db
         .readers()
         .with(|c| {
-            let mut s = c.prepare("SELECT id, name FROM machines ORDER BY name, id")?;
+            let mut s = c.prepare("SELECT id, name FROM machines WHERE removed_at IS NULL ORDER BY name, id")?;
             s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
         })
         .unwrap_or_default();

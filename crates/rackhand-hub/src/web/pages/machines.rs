@@ -10,7 +10,7 @@ use crate::web::auth::flow::to_step_up;
 use crate::web::auth::step_up;
 use crate::web::{Ctx, Web};
 
-fn machine_id(path: &str) -> Option<&str> {
+pub(super) fn machine_id(path: &str) -> Option<&str> {
     let id = path.strip_prefix("/machines/")?.split('/').next()?;
     (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then_some(id)
 }
@@ -22,6 +22,9 @@ fn here(path: &str) -> String {
 
 pub(super) async fn accept_host_key(web: &Web, ctx: &Ctx) -> Response<Body> {
     let Some(user) = &ctx.user else { return redirect("/sign-in") };
+    if let Some(refused) = super::machine_controls::removed(web, ctx) {
+        return refused;
+    }
     if !step_up::fresh(&web.0.db, user.step_up_at, ctx.now_ms) {
         return to_step_up(&here(&ctx.path));
     }
@@ -60,6 +63,9 @@ pub(super) async fn accept_host_key(web: &Web, ctx: &Ctx) -> Response<Body> {
 /// Confirms the guest the form names as the machine's (its proposal or binding, or the guest it now looks like).
 pub(super) async fn confirm_binding(web: &Web, ctx: &Ctx) -> Response<Body> {
     let Some(user) = &ctx.user else { return redirect("/sign-in") };
+    if let Some(refused) = super::machine_controls::removed(web, ctx) {
+        return refused;
+    }
     if !step_up::fresh(&web.0.db, user.step_up_at, ctx.now_ms) {
         return to_step_up(&here(&ctx.path));
     }
@@ -101,6 +107,9 @@ pub(super) async fn confirm_binding(web: &Web, ctx: &Ctx) -> Response<Body> {
 pub(super) async fn level(web: &Web, ctx: &Ctx) -> Response<Body> {
     use rusqlite::OptionalExtension;
     let Some(user) = &ctx.user else { return redirect("/sign-in") };
+    if let Some(refused) = super::machine_controls::removed(web, ctx) {
+        return refused;
+    }
     let Some(id) = machine_id(&ctx.path) else { return status(StatusCode::NOT_FOUND, "No such machine") };
     let (Some(registry), Some(ticket)) = (web.0.registry.as_ref(), web.ticket()) else {
         return show_machine(
@@ -152,7 +161,7 @@ pub(super) async fn level(web: &Web, ctx: &Ctx) -> Response<Body> {
     if let Err(e) = web.0.audit.append(&user.name, "machine.level_change_issued", Some(id), &data).await {
         tracing::error!(error = %e, "audit");
     }
-    let os = if kind == "alpine" || kind == "windows" { kind.as_str() } else { "linux" };
+    let os = super::machine_controls::system(&kind);
     let lines = super::add::install_commands(web, ctx, os, &ticket, token.as_str(), monitor, mode == "remote");
     let effect = if monitor {
         "It removes the hub's users, keys, sudoers file and command list, so the hub can no longer act on the machine."

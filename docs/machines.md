@@ -2,7 +2,8 @@
 
 A machine is a Linux, Alpine or Windows host with Rackhand's probe on it. The probe reports vitals, services,
 containers, pending updates and security signals to its hub. This page covers the choices you make when adding one,
-the install commands, what the probe and its helper are allowed to do, and removing them.
+the install commands, what the probe and its helper are allowed to do, making a new join command, and removing
+machines.
 
 ## Access levels
 
@@ -48,6 +49,8 @@ account. The hub shows the install command. It carries two values:
 - the **ticket**, which names the hub's endpoint id (its public key), addresses and relays. The probe pins that id, so
   it only ever talks to this hub.
 - the **token**, a single-use secret for this one machine. It works once, for 60 minutes.
+
+The page of the hub's own site has an **Add a machine** button that opens the same form and leads back there.
 
 Run the command on the machine. The machine appears on the Overview once its probe connects. For a managed machine the
 hub then tests SSH as each account before it marks the machine enrolled.
@@ -182,10 +185,44 @@ If a hub is rebuilt with a new identity, a probe can be given the new hub's tick
 Then restart the probe (`systemctl restart rackhand-probe`). A hub restored from its backup keeps its identity, so its
 probes need nothing (see [recovery.md](recovery.md)).
 
+## A new join command
+
+When a command ran out before you used it, got into the wrong hands, or the machine was installed anew, open the
+machine's page and choose **New join command**. You get a command with the machine's access level, mode and role, for
+60 minutes. Every earlier command for the machine stops working.
+
+If the machine has joined before, this also cuts off its probe at once, so the dashboard asks for a fresh code first.
+The machine shows as Pending until you run the new command on it, or as Revoked once the command has run out, and
+reports nothing until then. Run the command on the machine without uninstalling anything first: the probe makes itself
+a new key, because the hub never accepts the old one again, and the machine keeps its history. A managed machine is
+Pending until the hub's SSH test passes, as when it was added.
+
+A job that is running isn't stopped. On a remote-mode machine it fails, because the hub's SSH goes through the probe.
+
+## Removing a machine from the hub
+
+On the machine's page, choose **Remove**. It asks for a fresh code, unless the machine never joined. The machine
+leaves every list, its probe is cut off, its open incidents are resolved, and its name can be used again. Its history
+stays: its incidents name it with "(removed)", its jobs and audit entries show its id, and its page stays at the same
+address. A removed machine can't be brought back; add it again as a new one.
+
+The hub refuses it, and says why, while:
+
+- a job is running on the machine, or a step that outlived its job;
+- the machine is quarantined: release it first, or its saved firewall settings are lost;
+- the machine is a Proxmox host, and a guest bound to it is quarantined or has a running job.
+
+Removing a Proxmox host unbinds its guests. When you add the host again, the hub proposes them again and you confirm
+each.
+
+Removing a machine uninstalls nothing on it. Do that first with the `unenroll` runbook, or afterwards by hand, as
+below.
+
 ## Removing Rackhand from a machine
 
 - **Managed Linux or Alpine:** run the `unenroll` runbook on the machine from the dashboard. It is high risk, so it
-  needs an approval with step-up. It removes everything below, then revokes the machine on the hub.
+  needs an approval with step-up. It removes everything below, then revokes the machine on the hub. The machine
+  stays listed as Revoked: remove it as above, or bring it back with a new join command.
 - **Monitor machine, or by hand:** as root on the machine:
 
   ```sh
@@ -205,7 +242,5 @@ only the probe's files there (`commands.json`, `helper-extra-paths`) and leaves 
 
 - Windows has no uninstall command: `rackhand-probe uninstall` is Linux and Alpine only, and the `unenroll` runbook
   targets Linux and Alpine.
-- The dashboard has no action that revokes a machine without the `unenroll` runbook. A monitor machine that ran
-  `uninstall` stays listed and shows as silent.
 - A role is chosen when the machine is added and can't be changed from the dashboard afterwards; the hub doesn't take
-  it from the machine (`--role` is ignored). To change it, add the machine again.
+  it from the machine (`--role` is ignored). To change it, remove the machine and add it again.

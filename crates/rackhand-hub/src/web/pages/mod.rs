@@ -10,6 +10,7 @@ mod find;
 mod first_run;
 mod jobs;
 mod library;
+mod machine_controls;
 mod machines;
 mod monitoring;
 mod notifiers;
@@ -68,6 +69,8 @@ pub(crate) async fn render(web: &Web, page: Page, ctx: &Ctx) -> Response<Body> {
         Page::AcceptHostKey => machines::accept_host_key(web, ctx).await,
         Page::BindingConfirm => machines::confirm_binding(web, ctx).await,
         Page::MachineLevel => machines::level(web, ctx).await,
+        Page::MachineRejoin => machine_controls::rejoin(web, ctx).await,
+        Page::MachineRemove => machine_controls::remove(web, ctx).await,
         Page::Add => add::page(web, ctx),
         Page::AddMachine => add::machine(web, ctx).await,
         Page::AddInvite => add::invite(web, ctx).await,

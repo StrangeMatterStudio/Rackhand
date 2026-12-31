@@ -109,13 +109,15 @@ fn policy_defaults_snapshot_required_no_auto_rollback() {
     assert_eq!(got, ("required".to_string(), 0));
 }
 
-/// A database the way the previous build made it: the peers table without the address columns, at version 1.
+/// A database the way the previous build made it: the peers table without the address columns, at version 1, and machines
+/// without what version 3 added.
 fn previous_build(name: &str) -> std::path::PathBuf {
     let path = temp(name);
     drop(Db::open(&path).unwrap());
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute_batch(
         "ALTER TABLE peers DROP COLUMN addrs; ALTER TABLE peers DROP COLUMN relays;
+         ALTER TABLE machines DROP COLUMN removed_at; ALTER TABLE machines DROP COLUMN retired_endpoints;
          INSERT INTO peers (id, site, endpoint_id, added_at) VALUES ('p1', 'beta', 'abc', 5);
          PRAGMA user_version = 1;",
     )
@@ -140,6 +142,29 @@ fn a_version_1_database_is_upgraded_and_keeps_its_rows() {
         ("beta", "[]", "[]"),
         "the row stays, the new columns are empty"
     );
+}
+
+#[test]
+fn a_version_2_database_gains_the_removal_columns_and_keeps_its_machines() {
+    let path = temp("upgrade-3");
+    drop(Db::open(&path).unwrap());
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(
+        "ALTER TABLE machines DROP COLUMN removed_at; ALTER TABLE machines DROP COLUMN retired_endpoints;
+         INSERT INTO sites (id, name, timezone) VALUES ('s', 'home', 'UTC');
+         INSERT INTO machines (id, site_id, name, kind, state) VALUES ('m', 's', 'web', 'linux', 'enrolled');
+         PRAGMA user_version = 2;",
+    )
+    .unwrap();
+    drop(old);
+    let db = Db::open(&path).unwrap();
+    let conn = db.connection();
+    let row: (String, String, Option<i64>, String) = conn
+        .query_row("SELECT name, state, removed_at, retired_endpoints FROM machines", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap();
+    assert_eq!(row, ("web".into(), "enrolled".into(), None, "[]".into()));
 }
 
 #[test]

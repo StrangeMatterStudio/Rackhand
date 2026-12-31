@@ -78,20 +78,25 @@ enum StepEndState {
 }
 
 impl Actions {
+    /// The machine; one that was removed is as unknown as one that never was (D235).
     pub(super) fn machine(&self, id: &str) -> Result<Machine, ActionsError> {
         self.inner
             .db
             .readers()
             .with(|c| {
-                c.query_row("SELECT id, kind, access, address, quarantine FROM machines WHERE id = ?1", [id], |r| {
-                    Ok(Machine {
-                        id: r.get(0)?,
-                        kind: r.get(1)?,
-                        access: r.get(2)?,
-                        address: r.get(3)?,
-                        quarantine: r.get(4)?,
-                    })
-                })
+                c.query_row(
+                    "SELECT id, kind, access, address, quarantine FROM machines WHERE id = ?1 AND removed_at IS NULL",
+                    [id],
+                    |r| {
+                        Ok(Machine {
+                            id: r.get(0)?,
+                            kind: r.get(1)?,
+                            access: r.get(2)?,
+                            address: r.get(3)?,
+                            quarantine: r.get(4)?,
+                        })
+                    },
+                )
                 .optional()
             })?
             .ok_or(ActionsError::UnknownMachine)
@@ -152,6 +157,8 @@ impl Actions {
         let params = serde_json::to_string(&start.params).unwrap_or_else(|_| "{}".into());
         let refused_for_disk = self.gate.as_ref().is_some_and(|g| !g.accepting_jobs());
         let guard = if refused_for_disk { None } else { self.inner.locks.acquire(&machine.id, self.lock_wait).await };
+        // it may have been removed, or have joined again from another address, while this job waited for it
+        let machine = self.machine(&machine.id)?;
         let row = |state| NewJob {
             id: &job_id,
             kind: JobKind::Runbook.as_str(),
@@ -481,6 +488,7 @@ impl Actions {
             return Err(ActionsError::MonitorOnly);
         }
         let guard = self.inner.locks.acquire(&machine.id, self.lock_wait).await.ok_or(ActionsError::MachineBusy)?;
+        let machine = self.machine(&machine.id)?;
         // Unique per call: one assistant job may run execs on several machines at once.
         let step_id = format!("exec-{}", new_id().to_string().to_ascii_lowercase());
         jobs::step_started(&self.inner.db, job_id, &step_id, Some(command), now_ms()).await?;

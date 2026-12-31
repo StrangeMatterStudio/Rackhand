@@ -665,6 +665,102 @@ mod level {
     }
 }
 
+/// 7.3.12, D235, D236: the machine page's new join command and removal, on a machine that is installed and connected.
+mod controls {
+    use super::*;
+
+    /// The admin has just given a code.
+    fn step_up(hub: &Hub) {
+        let db = rusqlite::Connection::open(hub.data.join("hub.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(10)).unwrap();
+        db.execute("UPDATE sessions SET step_up_at = ?1", [rackhand_store::ids::now_ms()]).unwrap();
+    }
+
+    /// Submits a form of the dashboard; the page it answers with.
+    fn submit(hub: &Hub, path: &str, fields: &str) -> String {
+        let csrf = field(&hub.curl(&["/add"]), "csrf");
+        unescape(&hub.curl(&["--data", &format!("csrf={csrf}{fields}"), path]))
+    }
+
+    /// The token of the command a page shows.
+    fn token(page: &str) -> String {
+        let at = page.find("--token ").unwrap_or_else(|| panic!("a command: {page}")) + 8;
+        page[at..].chars().take_while(char::is_ascii_alphanumeric).collect()
+    }
+
+    fn add(hub: &Hub) -> (String, String) {
+        let page = submit(hub, "/add/machine", "&os=linux&name=web1&access=managed&mode=local");
+        let sql = "SELECT id FROM machines WHERE name = 'web1'";
+        (hub.read_db().query_row(sql, [], |r| r.get(0)).unwrap(), token(&page))
+    }
+
+    fn enrolled(hub: &Hub, id: &str) {
+        within(Duration::from_secs(120), "the hub's SSH test enrolls it", || {
+            machine_column(hub, id, "state") == "enrolled"
+        });
+    }
+
+    /// The probe's service ends by itself, with the exit code that keeps it from starting again.
+    fn stopped(c: &Container, when: &str) {
+        within(Duration::from_secs(20), when, || sh(c, "systemctl is-active rackhand-probe || true") == "failed");
+        assert_eq!(sh(c, "systemctl show -p ExecMainStatus --value rackhand-probe"), "3", "{when}");
+    }
+
+    #[test]
+    fn a_connected_machine_joins_again_is_removed_and_added_again() {
+        let hub = hub("controls");
+        let release = Release::new("controls", "current", false);
+        let script = release.script(None);
+        let c = Container::start_systemd_with("debian-install-sshd", &[]);
+        within(Duration::from_secs(30), "systemd up", || {
+            matches!(sh(&c, "systemctl is-system-running 2>/dev/null || true").as_str(), "running" | "degraded")
+        });
+        let (id, first) = add(&hub);
+        ok(&install(&c, &hub, &release, &script, &first, ""));
+        enrolled(&hub, &id);
+        reporting(&hub);
+        let (endpoint, since) =
+            (machine_column(&hub, &id, "probe_endpoint_id"), machine_column(&hub, &id, "enrolled_at || ''"));
+
+        // two new commands: the machine is cut off at the first, and only the second works
+        step_up(&hub);
+        let earlier = token(&submit(&hub, &format!("/machines/{id}/rejoin"), ""));
+        stopped(&c, "the open connection is closed");
+        assert_eq!(machine_column(&hub, &id, "state"), "revoked");
+        let latest = token(&submit(&hub, &format!("/machines/{id}/rejoin"), ""));
+        sh(&c, "systemctl reset-failed rackhand-probe; systemctl start rackhand-probe");
+        stopped(&c, "and refused when it is started again");
+        for old in [&first, &earlier] {
+            assert!(!install(&c, &hub, &release, &script, old, "").status.success(), "an earlier command is refused");
+        }
+        assert_eq!(machine_column(&hub, &id, "state"), "revoked");
+
+        // nothing is uninstalled first; the machine is the same one, with a new key
+        ok(&install(&c, &hub, &release, &script, &latest, ""));
+        assert_eq!(sh(&c, "systemctl is-active rackhand-probe rackhand-probe-helper"), "active\nactive");
+        enrolled(&hub, &id);
+        assert_ne!(machine_column(&hub, &id, "probe_endpoint_id"), endpoint, "a new key");
+        assert_ne!(machine_column(&hub, &id, "enrolled_at || ''"), since);
+        reporting(&hub);
+        assert_eq!(sh(&c, "ls -A /var/lib/rackhand-probe | grep -c node.key.new"), "0");
+        assert_eq!(sh(&c, "stat -c '%a %U' /var/lib/rackhand-probe/node.key"), "600 rackhand-probe");
+
+        // removed: cut off, in no list, and its name free for the same machine as a new one
+        step_up(&hub);
+        let page = submit(&hub, &format!("/machines/{id}/remove"), "");
+        assert!(page.contains("web1 was removed") && page.contains("rackhand-probe uninstall"), "{page}");
+        stopped(&c, "the removed machine's connection is closed");
+        assert!(!hub.metrics().contains("web1"), "not on /metrics");
+        assert!(!hub.curl(&["/"]).contains(&id), "not on the Overview");
+        let (again, token) = add(&hub);
+        assert_ne!(again, id);
+        ok(&install(&c, &hub, &release, &script, &token, ""));
+        enrolled(&hub, &again);
+        reporting(&hub);
+        assert!(unescape(&hub.curl(&[&format!("/machines/{id}")])).contains("web1 (removed)"), "its page stays");
+    }
+}
+
 /// Connections end to end (plan T70, AC14, AC55): a probe in a container, a hub with a threat list, and a destination the
 /// container really connects to.
 mod conn {

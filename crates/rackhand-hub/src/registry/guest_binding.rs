@@ -10,7 +10,7 @@
 //! arrives, the machines are judged again. A probe that reports no MACs isn't judged, so a probe that can't read
 //! them is never a mismatch.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use rackhand_store::{Db, RegistryChange, Row, RowUpdate, WriteCmd};
@@ -92,9 +92,11 @@ impl GuestBindings {
 
     fn current(&self, machine: &str) -> Result<Option<(Option<String>, String)>, BindingError> {
         Ok(self.db.readers().with(|c| {
-            c.query_row("SELECT proxmox_ref, proxmox_ref_state FROM machines WHERE id = ?1", [machine], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            c.query_row(
+                "SELECT proxmox_ref, proxmox_ref_state FROM machines WHERE id = ?1 AND removed_at IS NULL",
+                [machine],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()
         })?)
     }
@@ -180,6 +182,9 @@ impl GuestBindings {
     pub async fn confirm(&self, machine: &str, reference: &str, by: &str, _now_ms: i64) -> Result<bool, BindingError> {
         let Some((bound, _)) = self.current(machine)? else { return Ok(false) };
         let seen = self.seen().get(machine).cloned();
+        if self.host_removed(reference)? {
+            return Ok(false);
+        }
         if bound.as_deref() != Some(reference) && seen.as_deref() != Some(reference) {
             return Ok(false);
         }
@@ -190,15 +195,34 @@ impl GuestBindings {
 
     /// The guest a mismatched machine now looks like, if one.
     pub fn looks_like(&self, machine: &str) -> Option<String> {
-        self.seen().get(machine).cloned()
+        let seen = self.seen().get(machine).cloned()?;
+        (!self.host_removed(&seen).ok()?).then_some(seen)
+    }
+
+    fn removed(&self) -> rusqlite::Result<HashSet<String>> {
+        self.db.readers().with(|c| {
+            let mut s = c.prepare("SELECT id FROM machines WHERE removed_at IS NOT NULL")?;
+            s.query_map([], |r| r.get(0))?.collect()
+        })
+    }
+
+    /// Whether the Proxmox host a binding names was removed: nothing acts through it any more (D235).
+    fn host_removed(&self, reference: &str) -> rusqlite::Result<bool> {
+        let reference: serde_json::Value = serde_json::from_str(reference).unwrap_or_default();
+        let Some(host) = reference["cluster"].as_str() else { return Ok(false) };
+        Ok(self.removed()?.contains(host))
     }
 
     fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         m.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn all_guests(&self) -> Vec<GuestMacs> {
-        Self::lock(&self.hosts).values().flatten().cloned().collect()
+    /// Every host's guests; those of a host that was removed are forgotten, also when its last poll ended after that.
+    fn all_guests(&self) -> rusqlite::Result<Vec<GuestMacs>> {
+        let removed = self.removed()?;
+        let mut hosts = Self::lock(&self.hosts);
+        hosts.retain(|host, _| !removed.contains(host));
+        Ok(hosts.values().flatten().cloned().collect())
     }
 
     /// A probe's Hello: the MACs of its interfaces. The machine is judged against the guests known now.
@@ -209,7 +233,7 @@ impl GuestBindings {
             return Ok(());
         }
         Self::lock(&self.reported).insert(machine.to_string(), macs.clone());
-        let guests = self.all_guests();
+        let guests = self.all_guests()?;
         if !guests.is_empty() {
             self.observe(machine, &macs, &guests, now_ms).await?;
         }
@@ -219,7 +243,7 @@ impl GuestBindings {
     /// A Proxmox host's guests from a poll that loaded every one; every machine that reported MACs is judged again.
     pub async fn host_guests(&self, host: &str, guests: Vec<GuestMacs>, now_ms: i64) -> Result<(), BindingError> {
         Self::lock(&self.hosts).insert(host.to_string(), guests);
-        let all = self.all_guests();
+        let all = self.all_guests()?;
         let reported: Vec<(String, Vec<String>)> =
             Self::lock(&self.reported).iter().map(|(m, macs)| (m.clone(), macs.clone())).collect();
         for (machine, macs) in reported {

@@ -19,6 +19,8 @@ pub enum WriteMode {
     InsertIfTableEmpty,
     /// Insert, or update the row with the same value in this key column (never deletes, so no cascade fires).
     Upsert(&'static str),
+    /// Delete the rows with these columns' values; none is fine.
+    Delete,
 }
 
 /// One row written to one table.
@@ -36,6 +38,11 @@ impl RowWrite {
 
     pub fn replace(table: &'static str, row: Row) -> RowWrite {
         RowWrite { table, row, mode: WriteMode::Replace }
+    }
+
+    /// Deletes the rows that have all of `row`'s values.
+    pub fn delete(table: &'static str, row: Row) -> RowWrite {
+        RowWrite { table, row, mode: WriteMode::Delete }
     }
 
     pub fn upsert(table: &'static str, key: &'static str, row: Row) -> RowWrite {
@@ -120,6 +127,20 @@ pub enum WriteCmd {
     PutWindow(Row),
     // Registry, Peers, Assist, MCP, Web
     RegistryChange(RegistryChange),
+    RemoveMachine(crate::machines::RemoveMachine),
+    RejoinMachine(crate::machines::RejoinMachine),
+    /// Cuts a machine off and ends its unused tokens; it stays listed, and a new join command brings it back.
+    RevokeMachine(String),
+    /// A join token for a machine that must be enrolled when it is stored.
+    MachineToken {
+        machine_id: String,
+        token: Row,
+    },
+    /// Enrolls a machine that is still `pending` with this probe endpoint; anything else is left as it is (D84).
+    EnrollPending {
+        machine_id: String,
+        endpoint: Option<String>,
+    },
     PutPeerSummary(Row),
     PutJobToken(Row),
     PutMcpKey(Row),
@@ -186,6 +207,11 @@ impl WriteCmd {
             PutQuarantineRule,
             PutWindow,
             RegistryChange,
+            RemoveMachine,
+            RejoinMachine,
+            RevokeMachine,
+            MachineToken,
+            EnrollPending,
             PutPeerSummary,
             PutJobToken,
             PutMcpKey,
@@ -233,6 +259,8 @@ pub enum StoreError {
     /// A conditional update found the row no longer in the state it needed (decided, used).
     #[error("conflict: {0}")]
     Conflict(&'static str),
+    #[error("refused: {0}")]
+    Refused(#[from] crate::machines::MachineRefusal),
     #[error(transparent)]
     Series(#[from] crate::series::SeriesError),
     #[error(transparent)]
@@ -289,7 +317,7 @@ fn check_ident(s: &str) -> Result<(), StoreError> {
     }
 }
 
-fn write_row(tx: &rusqlite::Transaction<'_>, w: &RowWrite) -> Result<usize, StoreError> {
+pub(crate) fn write_row(tx: &rusqlite::Transaction<'_>, w: &RowWrite) -> Result<usize, StoreError> {
     check_ident(w.table)?;
     let cols: Vec<&str> = w.row.keys().copied().collect();
     for c in &cols {
@@ -312,8 +340,16 @@ fn write_row(tx: &rusqlite::Transaction<'_>, w: &RowWrite) -> Result<usize, Stor
         let values: Vec<&Value> = w.row.values().collect();
         return Ok(tx.execute(&sql, rusqlite::params_from_iter(values))?);
     }
+    if w.mode == WriteMode::Delete {
+        let Some(first) = cols.first() else { return Err(StoreError::MissingColumn("any")) };
+        let mut sql = format!("DELETE FROM {} WHERE \"{first}\" = ?1", w.table);
+        for (i, c) in cols.iter().enumerate().skip(1) {
+            sql.push_str(&format!(" AND \"{c}\" = ?{}", i + 1));
+        }
+        return Ok(tx.execute(&sql, rusqlite::params_from_iter(w.row.values()))?);
+    }
     let verb = match w.mode {
-        WriteMode::Upsert(_) => unreachable!("handled above"),
+        WriteMode::Delete | WriteMode::Upsert(_) => unreachable!("handled above"),
         WriteMode::Insert => "INSERT",
         WriteMode::Replace => "INSERT OR REPLACE",
         WriteMode::InsertIfTableEmpty => {
@@ -492,6 +528,16 @@ fn level_guard(conn: &Connection, cmd: &WriteCmd) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// A removed machine's row doesn't change any more, whatever asks (D235).
+fn refuse_removed(tx: &rusqlite::Transaction<'_>, u: &RowUpdate) -> Result<(), StoreError> {
+    if let ("machines", ("id", Value::Text(id))) = (u.table, &u.key) {
+        if crate::machines::removed(tx, id)? {
+            return Err(crate::machines::MachineRefusal::Removed.into());
+        }
+    }
+    Ok(())
+}
+
 fn apply(conn: &mut Connection, cmd: WriteCmd) -> Result<usize, StoreError> {
     level_guard(conn, &cmd)?;
     match cmd {
@@ -552,11 +598,20 @@ fn apply(conn: &mut Connection, cmd: WriteCmd) -> Result<usize, StoreError> {
                 n += write_row(&tx, w)?;
             }
             for u in &change.updates {
+                refuse_removed(&tx, u)?;
                 n += update_row(&tx, u)?;
             }
             tx.commit()?;
             Ok(n)
         }
+        WriteCmd::RemoveMachine(cmd) => crate::machines::remove(conn, &cmd),
+        WriteCmd::RejoinMachine(cmd) => crate::machines::rejoin(conn, cmd),
+        WriteCmd::RevokeMachine(id) => crate::machines::revoke(conn, &id),
+        WriteCmd::MachineToken { machine_id, token } => crate::machines::token_for_enrolled(conn, &machine_id, token),
+        WriteCmd::EnrollPending { machine_id, endpoint } => Ok(conn.execute(
+            "UPDATE machines SET state = 'enrolled' WHERE id = ?1 AND state = 'pending' AND probe_endpoint_id IS ?2",
+            rusqlite::params![machine_id, endpoint],
+        )?),
         WriteCmd::CreateApproval(row) => {
             let tx = conn.transaction()?;
             let n = write_row(&tx, &RowWrite::insert("approvals", row))?;
@@ -674,6 +729,11 @@ fn apply(conn: &mut Connection, cmd: WriteCmd) -> Result<usize, StoreError> {
         }
         WriteCmd::CreateJob(row) => {
             let tx = conn.transaction()?;
+            if let Some(target) = opt_text(&row, "target") {
+                if crate::machines::removed(&tx, target)? {
+                    return Err(crate::machines::MachineRefusal::Removed.into());
+                }
+            }
             let n = write_row(&tx, &RowWrite::insert("jobs", row))?;
             tx.commit()?;
             Ok(n)

@@ -359,7 +359,7 @@ enum JoinResponse {
     Device  { user: String, hub_site: String },
     Operator{ hub_site: String },
     Peer    { site: String, hub_version: SemVer, relays: Vec<RelayUrl> },
-    Error   { code: JoinError, message: String }, // expired | used | wrong_kind | site_name_taken | rate_limited | invalid
+    Error   { code: JoinError, message: String }, // expired | used | wrong_kind | site_name_taken | rate_limited | invalid | key_retired
 }
 // Present only for Access::Managed: what the installer needs to create the hub's accounts (7.3.7)
 struct ManagedSetup { automation_pubkey: String, assistant_pubkey: Option<String>, sudoers: String,
@@ -375,6 +375,11 @@ struct ManagedSetup { automation_pubkey: String, assistant_pubkey: Option<String
   `hub` (D62).
 - A token issued to change an enrolled machine's access level (7.3.12) is bound to that machine's id; the join then
   keeps the machine id and its history.
+- A machine's endpoint id that was cut off (removed, unenrolled, or given a new join command, 7.3.12) never joins
+  again: the hub checks the token first, then answers `key_retired` and leaves the token unused. The probe then makes
+  a new key, joins once more with it, and keeps it only if that succeeds (D236).
+- A join that brings a cut-off machine back is its first again: `enrolled_at` is now, and a managed machine is
+  `pending` until an SSH test from after the join passes.
 - Peer joins are pairwise: linking A with B and B with C doesn't link A with C. A peer join with a site name already
   known to the hub fails with `site_name_taken`.
 
@@ -455,7 +460,10 @@ struct Report {
   that offset. Rule windows (7.6.1) use this corrected time, so a replayed batch that arrives in one burst still lands
   on the times it was sampled. An offset over 30 s raises a `clock_skew` warning.
 - **Errors.** `0x11` when the endpoint id isn't the one registered to `machine_id`; `0x12` (the probe keeps buffering
-  and retries hourly); `0x13` (the probe stops and exits with code 3).
+  and retries hourly); `0x13` (the probe stops and exits with code 3). The hub closes an open connection with `0x13`
+  as soon as its endpoint id is cut off (removed, unenrolled, or a new join command, 7.3.12), not at the next connect
+  (D237). When the hub can't be sure which connections a cut-off meant, it closes one whose endpoint id is no longer the
+  machine's with `0x11`: the probe then connects again, and admission answers a cut-off one with `0x13`.
 - **Reconnect.** Exponential backoff from 1 s to 60 s with jitter.
 - **Remote mode.** A probe enrolled with `mode = Remote` also accepts `rackhand/tunnel/1` connections from its pinned hub
   only, and splices each tunnel stream to `127.0.0.1:22` only (D60). A remote-mode probe at access level `monitor`
@@ -955,7 +963,18 @@ sequenceDiagram
   `rackhand-cli login <invite>`, `rackhand operator join <invite>`, or the peer page.
 - **Unenroll:** the high-risk runbook `unenroll` (or `rackhand-probe uninstall` locally) removes services, users, keys,
   the sudoers file and the command list; the hub revokes the endpoint id. A monitor machine has no account for the
-  runbook to use, so it is unenrolled with `rackhand-probe uninstall` on the machine, or just revoked on the hub.
+  runbook to use, so it is unenrolled with `rackhand-probe uninstall` on the machine, or just removed on the hub.
+- **New join command** (D236): on the Machine page (`POST /machines/{id}/rejoin`, admin). It ends every unused token
+  bound to the machine and makes a new one with the machine's access level, mode and roles. A machine that has joined
+  is revoked at once and its connection closed (7.3.2), so it needs a step-up; the machine keeps its id and history
+  and joins again with a new key. A running job doesn't stop it. Appliances have none.
+- **Remove** (D235): on the Machine page (`POST /machines/{id}/remove`, admin; a step-up unless it never joined). The
+  row stays for the history that refers to it, revoked, with `removed_at` set and the name `<name> (removed)`, so the
+  name is free. Its tokens and approvals end, its secrets are deleted, guests bound to it as a Proxmox host are
+  unbound, its connection closes and its incidents resolve. It is refused while a job or a detached step runs on it,
+  while it is isolated by quarantine, and for a Proxmox host while a guest bound to it is isolated or has a running
+  job. A removed machine is in no list, runs nothing and takes no change; its page stays as its history. Nothing is
+  uninstalled on the machine.
 
 #### 7.3.13 Git mirror
 
@@ -982,7 +1001,7 @@ ULIDs for ids, Unix milliseconds (UTC) for times. SQLite in WAL mode at `/var/li
 | Table | Fields |
 | --- | --- |
 | `sites` | id, name (unique, `[a-z0-9-]{1,32}`), timezone (IANA), is_local |
-| `machines` | id, site_id, name (unique per site), kind (`linux`, `alpine`, `windows`, `appliance`, `hypervisor`), os, address, mode (`local`, `remote`), access (`managed`, `monitor`), probe_endpoint_id, driver (appliances), roles (JSON array, closed set: `hub`, `operator`, `relay`, `hypervisor`, `storage`, `network`, `desktop`), tags (JSON array, free-form), policy_id, proxmox_ref (cluster, node, vmid, type), proxmox_ref_state (`none`, `proposed`, `confirmed`, `mismatch`), proxmox_ref_confirmed_by, enrolled_at, state (`pending`, `enrolled`, `revoked`), quarantine (`none`, `pending`, `applying`, `active`, `releasing`, `failed`) |
+| `machines` | id, site_id, name (unique per site), kind (`linux`, `alpine`, `windows`, `appliance`, `hypervisor`), os, address, mode (`local`, `remote`), access (`managed`, `monitor`), probe_endpoint_id, driver (appliances), roles (JSON array, closed set: `hub`, `operator`, `relay`, `hypervisor`, `storage`, `network`, `desktop`), tags (JSON array, free-form), policy_id, proxmox_ref (cluster, node, vmid, type), proxmox_ref_state (`none`, `proposed`, `confirmed`, `mismatch`), proxmox_ref_confirmed_by, enrolled_at, state (`pending`, `enrolled`, `revoked`), removed_at, retired_endpoints (JSON, endpoint ids that never join again), quarantine (`none`, `pending`, `applying`, `active`, `releasing`, `failed`) |
 | `devices` | id, user_id, name, endpoint_id, created_at, last_seen_ms, revoked_at |
 | `operators` | id, name, endpoint_id, runners (JSON), max_jobs, order, last_seen_ms, revoked_at |
 | `peers` | id, site, endpoint_id, allowed_queries (JSON), backup_quota_bytes (0 = off), added_at, last_seen_ms, revoked_at |
@@ -1130,12 +1149,19 @@ stateDiagram-v2
   Enrolled --> Maintenance: maintenance window starts
   Silent --> Maintenance: maintenance window starts
   Maintenance --> Enrolled: window ends
-  Enrolled --> Revoked: unenroll
-  Silent --> Revoked: unenroll
-  Revoked --> [*]
+  Enrolled --> Revoked: unenroll, or a new join command
+  Silent --> Revoked: unenroll, or a new join command
+  Revoked --> Pending: joins with a new join command (managed)
+  Revoked --> Enrolled: joins with a new join command (monitor)
+  Pending --> Removed: removed
+  Enrolled --> Removed: removed
+  Silent --> Removed: removed
+  Revoked --> Removed: removed
+  Removed --> [*]
 ```
 
-Quarantine is a separate state field (7.5.6), shown as `quarantined` health.
+Quarantine is a separate state field (7.5.6), shown as `quarantined` health. A machine that was cut off for a new join
+command shows as Pending while that command works. Removed is `revoked` with `removed_at` set.
 
 #### 7.5.2 Incident lifecycle
 
@@ -1559,6 +1585,7 @@ its approval happens on the peer's own dashboard.
 | Open tunnels and transfers, run diagnostics | no | yes | yes |
 | Edit runbooks, playbooks, policies, quarantine rules | no | no | yes |
 | Enroll and unenroll, create invites, MCP keys for others | no | no | yes |
+| Remove a machine, make it a new join command | no | no | yes (step-up once it has joined) |
 | Confirm a guest binding | no | no | yes (step-up after a mismatch) |
 | Users, roles, notifiers, settings | no | no | yes |
 
@@ -2428,3 +2455,4 @@ None.
 | 2026-12-14 | 5.2, 7.3.6, 7.3.11 (D213): the CLI reports its version on the MCP auth line, `TunnelOpen` and `XferOffer` (field `version`), so the hub applies the probe and operator rule to it and closes a refused one with `0x12`, newer as well as older (D194); operators send their version on the MCP auth line too; peers stay exempt on transfer; relays still report none, as they never dial a Rackhand ALPN; closes D193 | Final validation (TOOLS-586) | Owen |
 | 2026-12-29 | 7.3.7 (D232, D233): `job-stop` signals only the process recorded for the step, by its pid, start time and boot; a detached step whose unit never starts is given up 2 minutes after `job-start` (or at once after a reboot) and fails `runner_never_started`, on Linux and Windows; the 2 minutes, owner to confirm | Implementation (task board: TOOLS-998, TOOLS-997) | Implementation run |
 | 2026-12-29 | 5.2, AC43 (D234): the release workflow compares the hub and the probe it is about to upload with one more build from another directory, instead of building both twice again | First trial of the release workflow (task board: TOOLS-1002) | Owen |
+| 2026-12-31 | 7.3.1, 7.3.2, 7.3.12, 7.4.1, 7.5.1 (D235, D236, D237; designs/0004-machine-controls): an admin removes a machine or gives it a new join command from its page; an endpoint id that was cut off never joins again and the probe makes a new key; cutting a probe off closes its open connection; schema version 3 | Asked for (task board: TOOLS-1021, TOOLS-1022, TOOLS-1023) | Owen |

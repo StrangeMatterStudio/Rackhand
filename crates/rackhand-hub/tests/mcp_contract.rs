@@ -1311,3 +1311,22 @@ mod mcp {
         assert!(points.iter().all(|p| p[1] == 70.0), "tier 2 for fifty days");
     }
 }
+
+/// D235: a removed machine is no machine to an assistant, by its id, its old name or the one its row has now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_machine_is_unknown() {
+    let env = env("removed").await;
+    let token = key(&env, "u-bob", "d-bob", Scope::ReadRequest, now_ms() + 60_000).await;
+    let mut s = Session::with_token(&env, &env.bob, &token).await;
+    assert!(s.call("get_machine", json!({ "machine": "home/db" })).await.is_ok());
+    let cmd = rackhand_store::RemoveMachine { id: "m2".into(), now_ms: 1, stepped_up: true, secrets: vec![] };
+    env.db.writer().send(WriteCmd::RemoveMachine(cmd)).await.unwrap();
+    let listed = s.call("list_machines", json!({})).await.unwrap().to_string();
+    assert!(listed.contains("\"web\"") && !listed.contains("m2"), "{listed}");
+    for name in ["m2", "home/db", "home/db (removed)", "home/never"] {
+        let e = s.call("get_machine", json!({ "machine": name })).await.unwrap_err();
+        assert_eq!(e, "invalid_args", "{name}");
+        let e = s.call("run_runbook", json!({ "name": "restart-web", "target": name })).await.unwrap_err();
+        assert_eq!(e, "invalid_args", "{name}");
+    }
+}
