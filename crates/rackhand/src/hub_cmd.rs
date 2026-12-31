@@ -340,7 +340,8 @@ pub async fn run(config: &HubConfig) -> Result<(), String> {
     let probe_server =
         ProbeServer::new(ingest.clone(), Arc::new(MachinesDirectory(db.clone())), probe_server_settings(&db))
             .with_bindings(bindings.clone())
-            .with_greeted(greeted);
+            .with_greeted(greeted)
+            .with_revocations(registry.revocations());
     let pinned = rackhand_hub::ssh::enroll_test::Pinned { vault: vault.clone(), host_keys: host_keys.clone() };
     let enroll_test = Arc::new(rackhand_hub::ssh::enroll_test::EnrollTest::new(db.clone(), Arc::new(pinned)));
     joins::spawn_enroll_tests(ingest.clone(), enroll_test.clone(), greeted_rx, joins::SSH_RETRY);

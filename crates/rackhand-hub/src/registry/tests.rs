@@ -96,8 +96,10 @@ async fn revoking_a_machine_closes_its_endpoint_and_marks_it() {
     let registry = Registry::load(db.clone()).unwrap();
     let probe = rackhand_proto::alpn::PROBE;
     assert_eq!(registry.admission(probe, &endpoint), Admission::Allowed);
+    let mut cut_off = registry.revocations().subscribe();
     assert!(registry.revoke_machine("a").await.unwrap());
     assert_eq!(registry.admission(probe, &endpoint), Admission::Revoked, "at once");
+    assert_eq!(cut_off.try_recv().unwrap(), endpoint, "an open connection hears of it");
     let state = |id: &str| -> String {
         db.readers().with(|c| c.query_row("SELECT state FROM machines WHERE id = ?1", [id], |r| r.get(0))).unwrap()
     };

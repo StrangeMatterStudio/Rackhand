@@ -31,11 +31,17 @@ impl DiskSpace for Roomy {
 
 /// Which machine each probe endpoint is enrolled as.
 #[derive(Debug, Default)]
-struct Directory(Mutex<HashMap<EndpointId, [u8; 16]>>);
+struct Directory(Mutex<HashMap<EndpointId, [u8; 16]>>, Mutex<Option<tokio::sync::broadcast::Sender<EndpointId>>>);
 
 impl ProbeDirectory for Directory {
     fn machine_of(&self, endpoint: &EndpointId) -> Option<[u8; 16]> {
-        self.0.lock().unwrap().get(endpoint).copied()
+        let found = self.0.lock().unwrap().get(endpoint).copied();
+        // cuts the id off right after the first look found it
+        if let Some(revocations) = self.1.lock().unwrap().take() {
+            self.0.lock().unwrap().remove(endpoint);
+            revocations.send(*endpoint).unwrap();
+        }
+        found
     }
 }
 
@@ -48,6 +54,7 @@ struct Env {
     relay_url: iroh::RelayUrl,
     dir: std::path::PathBuf,
     server: ProbeServer,
+    revocations: tokio::sync::broadcast::Sender<EndpointId>,
     _relay: iroh_relay::server::Server,
     _hub: Endpoint,
 }
@@ -69,15 +76,23 @@ async fn env(name: &str, settings: ServerSettings) -> Env {
     let hub = rackhand_net::testing::endpoint(&relay_url, &[alpn::PROBE]).await;
     let registry = Arc::new(MemoryRegistry::default());
     let directory = Arc::new(Directory::default());
-    let server = ProbeServer::new(ingest.clone(), directory.clone(), settings);
+    let revocations = tokio::sync::broadcast::Sender::new(4);
+    let server = ProbeServer::new(ingest.clone(), directory.clone(), settings).with_revocations(revocations.clone());
     let router = rackhand_net::router::Router::new(hub.clone(), registry.clone()).route(alpn::PROBE, server.handler());
     tokio::spawn(router.serve());
     let mut addr = hub.addr();
     addr.addrs.insert(TransportAddr::Relay(relay_url.clone()));
-    Env { db, ingest, registry, directory, addr, relay_url, dir, server, _relay: relay, _hub: hub }
+    Env { db, ingest, registry, directory, addr, relay_url, dir, server, revocations, _relay: relay, _hub: hub }
 }
 
 impl Env {
+    /// Cuts an endpoint off as the Registry does: the row, admission, then the message.
+    fn cut_off(&self, id: EndpointId) {
+        self.directory.0.lock().unwrap().remove(&id);
+        self.registry.revoke(id);
+        self.revocations.send(id).unwrap();
+    }
+
     /// A probe enrolled as `machine`, with an empty buffer (a new epoch).
     async fn probe(&self, name: &str, machine: [u8; 16]) -> Link {
         self.probe_with(name, machine, None, "0.1.0").await
@@ -354,6 +369,80 @@ async fn revoked_probe_gets_0x13_and_exits_3() {
     let stop = link.connect(&table(), now_ms()).await.unwrap_err();
     assert_eq!(stop, Stop::Revoked);
     assert_eq!(stop.exit_code(), Some(3), "the probe stops and exits with code 3");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connected_probe_is_closed_with_0x13_when_it_is_cut_off() {
+    let env = env("cut-off", ServerSettings::default()).await;
+    let (mut link, mut other) = (env.probe("cut", M1).await, env.probe("other", M2).await);
+    let (mut s, mut kept) = (connect(&mut link).await, connect(&mut other).await);
+    env.cut_off(link.endpoint_id());
+    let stop = link.read_acks(&mut s, |_| false, Duration::from_secs(1)).await.unwrap_err();
+    assert_eq!(stop, Stop::Revoked);
+    assert_eq!(stop.exit_code(), Some(3));
+    assert_eq!(link.connect(&table(), now_ms()).await.unwrap_err(), Stop::Revoked, "and refused after that");
+    // another machine's connection goes on
+    let r = report(&mut other, now_ms(), 1.0);
+    other.queue(&r, now_ms()).unwrap();
+    kept.send_report(&r).await.unwrap();
+    drained(&mut other, &mut kept).await;
+    assert_eq!(env.server.connected(), [text(M2)]);
+}
+
+/// The session waits for the first byte of a stream; a peer that never sends it can't hold off the close.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_that_stalls_a_stream_is_closed_too() {
+    use rackhand_proto::probe::{Hello, ProbeToHub, probe_to_hub};
+    let env = env("stall", ServerSettings::default()).await;
+    let endpoint = rackhand_net::testing::endpoint(&env.relay_url, &[]).await;
+    env.registry.allow(alpn::PROBE, endpoint.id());
+    env.directory.0.lock().unwrap().insert(endpoint.id(), M1);
+    let conn = endpoint.connect(env.addr.clone(), alpn::PROBE).await.unwrap();
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let hello = Hello { machine_id: M1.to_vec(), epoch: 1, label_table: table(), ..Default::default() };
+    let hello = ProbeToHub { msg: Some(probe_to_hub::Msg::Hello(hello)) };
+    rackhand_net::frames::write_msg(&mut send, &hello).await.unwrap();
+    rackhand_net::frames::read(&mut recv).await.unwrap(); // the Welcome
+    // the hub learns of the first stream from the second one's data, and waits for the first one's
+    let _silent = conn.open_uni().await.unwrap();
+    let mut second = conn.open_uni().await.unwrap();
+    second.write_all(&[rackhand_proto::streams::LIVE]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    env.cut_off(endpoint.id());
+    let reason = tokio::time::timeout(Duration::from_secs(1), conn.closed()).await.expect("closed within a second");
+    assert_eq!(rackhand_net::close_code(&reason), Some(rackhand_proto::close::CloseCode::Revoked));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_cut_off_while_it_connects_is_closed() {
+    let env = env("connecting", ServerSettings::default()).await;
+    let mut link = env.probe("connecting", M1).await;
+    *env.directory.1.lock().unwrap() = Some(env.revocations.clone());
+    let stop = match link.connect(&table(), now_ms()).await {
+        Err(stop) => stop,
+        Ok(mut s) => link.read_acks(&mut s, |_| false, Duration::from_secs(1)).await.unwrap_err(),
+    };
+    assert_eq!(stop, Stop::Revoked);
+}
+
+/// The hub remembers only so many cut-off ids for a slow listener. One that missed some looks for itself.
+#[tokio::test]
+async fn a_probe_whose_message_was_missed_is_closed_and_an_enrolled_one_is_not() {
+    let env = env("missed", ServerSettings::default()).await;
+    let (mut link, mut other) = (env.probe("missed", M1).await, env.probe("fine", M2).await);
+    let (mut s, mut kept) = (connect(&mut link).await, connect(&mut other).await);
+    // one thread, and nothing here waits: the listeners run only after more messages than are kept
+    env.cut_off(link.endpoint_id());
+    for i in 10..20u8 {
+        env.revocations.send(iroh::SecretKey::from_bytes(&[i; 32]).public()).unwrap();
+    }
+    let stop = link.read_acks(&mut s, |_| false, Duration::from_secs(1)).await.unwrap_err();
+    assert_eq!(stop, Stop::IdentityMismatch, "it tries again");
+    assert_eq!(link.connect(&table(), now_ms()).await.unwrap_err(), Stop::Revoked, "and is refused for good");
+    let r = report(&mut other, now_ms(), 1.0);
+    other.queue(&r, now_ms()).unwrap();
+    kept.send_report(&r).await.unwrap();
+    drained(&mut other, &mut kept).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
