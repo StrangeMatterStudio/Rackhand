@@ -52,7 +52,10 @@ pub(crate) fn render(web: &Web, auth: Option<&str>, now_ms: i64) -> Response<Bod
         .db
         .readers()
         .with(|c| {
-            let mut s = c.prepare("SELECT m.id, s.name, m.name FROM machines m JOIN sites s ON s.id = m.site_id")?;
+            let mut s = c.prepare(
+                "SELECT m.id, s.name, m.name FROM machines m JOIN sites s ON s.id = m.site_id
+                                       WHERE m.removed_at IS NULL",
+            )?;
             s.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?.collect()
         })
         .unwrap_or_default();

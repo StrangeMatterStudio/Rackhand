@@ -708,3 +708,35 @@ async fn assistant_job_without_report_ends_after_deadline() {
         "the one in its grace, later"
     );
 }
+
+/// D235: no such machine, and nothing recorded, also for a job that waited for it while it was removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_machine_runs_nothing() {
+    let runner = Arc::new(Fake::default());
+    let (db, actions, _) = setup("removed", "managed", runner.clone()).await;
+    let assistant = actions.open_assistant_job("service-down", "user:admin", None).await.unwrap();
+    let held = actions.inner.locks.acquire("m1", Duration::from_secs(1)).await.unwrap();
+    let spawn = |a: Actions, assistant: Option<String>| {
+        tokio::spawn(async move {
+            match assistant {
+                Some(j) => a.exec(&j, "m1", "uptime", Duration::from_secs(5)).await.map(|_| ()),
+                None => a.run(job("admin")).await.map(|_| ()),
+            }
+        })
+    };
+    let waiting = [spawn(actions.clone(), None), spawn(actions.clone(), Some(assistant.clone()))];
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let cmd = rackhand_store::RemoveMachine { id: "m1".into(), now_ms: 1, stepped_up: true, secrets: vec![] };
+    db.writer().send(WriteCmd::RemoveMachine(cmd)).await.unwrap();
+    drop(held);
+    for w in waiting {
+        assert!(matches!(w.await.unwrap(), Err(ActionsError::UnknownMachine)));
+    }
+    assert!(matches!(actions.run(job("admin")).await, Err(ActionsError::UnknownMachine)));
+    let run = actions.exec(&assistant, "m1", "uptime", Duration::from_secs(5)).await;
+    assert!(matches!(run, Err(ActionsError::UnknownMachine)));
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 0);
+    let count = |sql: &str| -> i64 { db.readers().with(|c| c.query_row(sql, [], |r| r.get(0))).unwrap() };
+    assert_eq!(count("SELECT count(*) FROM jobs WHERE target = 'm1'"), 0);
+    assert_eq!(count("SELECT count(*) FROM job_steps"), 0);
+}

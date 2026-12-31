@@ -2318,6 +2318,20 @@ mod metrics {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_removed_machines_series_are_left_out() {
+        let app = app_with_series("metrics-removed").await;
+        let cmd = rackhand_store::RemoveMachine {
+            id: "01JD0000000000000000000002".into(),
+            now_ms: 1,
+            stepped_up: true,
+            secrets: vec![],
+        };
+        app.db.writer().send(WriteCmd::RemoveMachine(cmd)).await.unwrap();
+        let body = text(send(&app.router, bearer(TOKEN)).await).await;
+        assert!(body.contains("machine=\"m0\"") && !body.contains("machine=\"m1"), "{body}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn hub_internals_present() {
         let app = app_with_series("metrics-internals").await;
         let body = text(send(&app.router, bearer(TOKEN)).await).await;

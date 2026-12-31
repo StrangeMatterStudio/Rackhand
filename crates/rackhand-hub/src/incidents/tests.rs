@@ -921,3 +921,36 @@ mod recovery {
         assert!(count(&db) > 0, "a machine that hasn't reported is silent once the rules run: {}", count(&db));
     }
 }
+
+/// D235: what is open about a removed machine is resolved, also by a hub that stopped before it did, and nothing opens
+/// for it again: no rule, no late event, no reopening.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_machine_leaves_nothing_open_and_opens_nothing() {
+    let mut env = Env::new("removed").await;
+    env.run(M1, CPU, T0, 16, 95.0).await;
+    env.ingest.raise_event(event(M1, "service.down", "nginx", EventSeverity::Warning, T0 + 16 * MIN)).await.unwrap();
+    env.ingest.raise_event(event(M2, "service.down", "smbd", EventSeverity::Warning, T0 + 16 * MIN)).await.unwrap();
+    env.incidents.evaluate(T0 + 16 * MIN).await.unwrap();
+    let open = |env: &Env| env.incidents().iter().filter(|i| i.1 == "open").count();
+    assert_eq!((env.incidents().len(), open(&env)), (3, 3), "{:?}", env.incidents());
+    let cmd = rackhand_store::RemoveMachine { id: M1.into(), now_ms: T0, stepped_up: true, secrets: vec![] };
+    env.db.writer().send(WriteCmd::RemoveMachine(cmd)).await.unwrap();
+    env.incidents.evaluate(T0 + 17 * MIN).await.unwrap();
+    assert_eq!(open(&env), 1, "the other machine's stays");
+    let by: Vec<Option<String>> = env
+        .db
+        .readers()
+        .with(|c| {
+            let mut s = c.prepare("SELECT resolved_by FROM incidents WHERE machine_id = ?1")?;
+            s.query_map([M1], |r| r.get(0))?.collect()
+        })
+        .unwrap();
+    assert_eq!(by, [Some("machine removed".to_string()), Some("machine removed".to_string())]);
+    // its last reports and events, and one that comes late
+    env.run(M1, CPU, T0 + 17 * MIN, 1, 50.0).await;
+    env.run(M1, CPU, T0 + 18 * MIN, 17, 95.0).await;
+    env.ingest.raise_event(event(M1, "service.down", "nginx", EventSeverity::Critical, T0 + 35 * MIN)).await.unwrap();
+    env.ingest.raise_event(event(M1, "service.down", "sshd", EventSeverity::Critical, T0 + 35 * MIN)).await.unwrap();
+    env.incidents.evaluate(T0 + 36 * MIN).await.unwrap();
+    assert_eq!((env.incidents().len(), open(&env)), (3, 1), "{:?}", env.incidents());
+}

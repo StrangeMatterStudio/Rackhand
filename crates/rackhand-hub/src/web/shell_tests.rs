@@ -1091,3 +1091,26 @@ async fn a_newcomer_is_told_what_each_thing_is() {
         }
     }
 }
+
+/// D235: a removed machine is in no list and no picker.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_machine_is_left_out_of_every_list() {
+    let (app, admin) = ready("shell-removed").await;
+    machine(&app, "01JD0000000000000000000001", "web-east").await;
+    machine(&app, "01JD0000000000000000000002", "web-west").await;
+    let lists = ["/", "/sites/home", "/find?q=web", "/patching", "/patching?add=window"];
+    for path in lists {
+        assert!(see(&app, path, &admin).await.contains("web-west"), "{path}");
+    }
+    let cmd = rackhand_store::RemoveMachine {
+        id: "01JD0000000000000000000002".into(),
+        now_ms: 1,
+        stepped_up: true,
+        secrets: vec![],
+    };
+    app.db.writer().send(WriteCmd::RemoveMachine(cmd)).await.unwrap();
+    for path in lists {
+        let html = see(&app, path, &admin).await;
+        assert!(html.contains("web-east") && !html.contains("web-west"), "{path}");
+    }
+}

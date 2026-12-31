@@ -33,7 +33,10 @@ fn other(e: impl std::fmt::Display) -> ProvisionError {
 
 fn site_of(db: &Db, machine: &str) -> Result<Option<String>, ProvisionError> {
     db.readers()
-        .with(|c| c.query_row("SELECT site_id FROM machines WHERE id = ?1", [machine], |r| r.get(0)).optional())
+        .with(|c| {
+            c.query_row("SELECT site_id FROM machines WHERE id = ?1 AND removed_at IS NULL", [machine], |r| r.get(0))
+                .optional()
+        })
         .map_err(other)
 }
 

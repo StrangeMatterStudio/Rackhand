@@ -59,8 +59,9 @@ struct State {
     checks: BTreeMap<String, Scheduled>,
     /// The agentless machines' polls, by check id (`driver:<machine id>`).
     agentless: BTreeMap<String, Scheduled>,
-    /// The `config/checks` text last synced, so a new revision is picked up.
-    synced: Option<String>,
+    /// The `config/checks` text and the machines' ids by name last synced, so that a new revision is picked up, and a
+    /// machine that was added or removed.
+    synced: Option<(String, BTreeMap<String, String>)>,
 }
 
 /// The API drivers, by name.
@@ -131,10 +132,7 @@ impl Checks {
     /// ones keep their schedule, and ones no longer there stop. Returns how many run.
     pub async fn sync(&self, text_now: &str) -> Result<usize, ChecksError> {
         let file = config::parse(text_now).map_err(ChecksError::Config)?;
-        let machines: BTreeMap<String, String> = self.inner.db.readers().with(|c| {
-            let mut s = c.prepare("SELECT name, id FROM machines")?;
-            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
-        })?;
+        let machines = self.machines()?;
         let mut next: BTreeMap<String, Scheduled> = BTreeMap::new();
         for spec in file.check {
             let machine_id = match &spec.machine {
@@ -187,16 +185,25 @@ impl Checks {
         let n = next.len();
         let mut state = self.state();
         state.checks = next;
-        state.synced = Some(text_now.to_string());
+        state.synced = Some((text_now.to_string(), machines));
         Ok(n)
     }
 
-    /// Syncs with the current `config/checks` revision when it changed since the last sync.
+    fn machines(&self) -> rusqlite::Result<BTreeMap<String, String>> {
+        self.inner.db.readers().with(|c| {
+            let mut s = c.prepare("SELECT name, id FROM machines WHERE removed_at IS NULL")?;
+            s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+        })
+    }
+
+    /// Syncs with the current `config/checks` revision when it, or which machine has which name, changed since the last
+    /// sync.
     pub async fn refresh(&self) -> Result<(), ChecksError> {
         let current = crate::library::config::current(&self.inner.db, "checks")
             .map_err(|e| ChecksError::Config(e.to_string()))?
             .unwrap_or_default();
-        if self.state().synced.as_deref() != Some(current.as_str()) {
+        let now = Some((current.clone(), self.machines()?));
+        if self.state().synced != now {
             self.sync(&current).await?;
         }
         if self.inner.api.is_some() {

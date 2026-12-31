@@ -32,9 +32,11 @@ impl Target {
         let row: Option<(String, String, String, String)> = db
             .readers()
             .with(|c| {
-                c.query_row("SELECT access, quarantine, roles, tags FROM machines WHERE id = ?1", [id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })
+                c.query_row(
+                    "SELECT access, quarantine, roles, tags FROM machines WHERE id = ?1 AND removed_at IS NULL",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
                 .optional()
             })
             .map_err(|_| ToolError::new("internal", "the machine couldn't be read"))?;

@@ -371,3 +371,39 @@ mod guest_macs {
         assert_eq!(binding(&db).1, "none");
     }
 }
+
+/// D235: a check that names a machine follows the name: it stops when that machine is removed, and runs for the next one
+/// that has it, without a change of the configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_follows_the_machine_that_has_its_name() {
+    let db = db("follows");
+    let ingest = Ingest::new(db.clone(), Bus::new(), Arc::new(Roomy));
+    let env = Env::start(db.clone(), ingest).await;
+    let t = |s: &str| Value::Text(s.into());
+    let site = Row::from([("id", t("s1")), ("name", t("home")), ("timezone", t("UTC"))]);
+    db.writer().send(WriteCmd::Batch(vec![rackhand_store::RowWrite::insert("sites", site)])).await.unwrap();
+    let library = crate::library::items::Library::new(db.clone(), crate::audit::Audit::new(db.writer())).0;
+    let text = one("interval_s = 15\n", "tcp", "machine = \"web\"\n");
+    library.save(Kind::Config, "checks", &text, "admin", 1).await.unwrap();
+    let add = |id: &str| {
+        let row = Row::from([("id", t(id)), ("site_id", t("s1")), ("name", t("web")), ("kind", t("linux"))]);
+        let writer = db.writer();
+        async move { writer.send(WriteCmd::Batch(vec![rackhand_store::RowWrite::insert("machines", row)])).await }
+    };
+    let runs_for = || env.checks.state().checks.get("web").and_then(|s| s.machine_id.clone());
+    env.checks.refresh().await.unwrap();
+    assert_eq!(runs_for(), None, "no such machine yet");
+    add("m1").await.unwrap();
+    env.checks.refresh().await.unwrap();
+    assert_eq!(runs_for().as_deref(), Some("m1"));
+    let cmd = rackhand_store::RemoveMachine { id: "m1".into(), now_ms: 1, stepped_up: true, secrets: vec![] };
+    db.writer().send(WriteCmd::RemoveMachine(cmd)).await.unwrap();
+    env.checks.refresh().await.unwrap();
+    assert_eq!(runs_for(), None);
+    let interval: i64 =
+        db.readers().with(|c| c.query_row("SELECT interval_s FROM checks WHERE id = 'web'", [], |r| r.get(0))).unwrap();
+    assert_eq!(interval, 0, "stopped");
+    add("m2").await.unwrap();
+    env.checks.refresh().await.unwrap();
+    assert_eq!(runs_for().as_deref(), Some("m2"));
+}

@@ -73,6 +73,16 @@ impl Peers {
 
     fn vitals(&self, q: &VitalsQuery) -> PeerAnswer {
         let Some(machine) = ulid_text(&q.machine) else { return denied("no such machine") };
+        let removed = self.inner.db.readers().with(|c| {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM machines WHERE id = ?1 AND removed_at IS NOT NULL)",
+                [&machine],
+                |r| r.get(0),
+            )
+        });
+        if removed.unwrap_or(true) {
+            return denied("no such machine");
+        }
         let labels: BTreeMap<String, String> = q
             .labels
             .as_ref()
@@ -93,7 +103,8 @@ impl Peers {
             .with(|c| {
                 use rusqlite::OptionalExtension;
                 c.query_row(
-                    "SELECT name, kind, os, access, state, quarantine, roles, tags FROM machines WHERE id = ?1",
+                    "SELECT name, kind, os, access, state, quarantine, roles, tags FROM machines
+                     WHERE id = ?1 AND removed_at IS NULL",
                     [&id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
                 )

@@ -81,7 +81,7 @@ pub(super) fn machines(web: &Web, now: i64, site: Option<&str>) -> rusqlite::Res
                        FROM incidents i WHERE i.machine_id = m.id AND i.state != 'resolved'),
                     coalesce(p.name, '')
              FROM machines m JOIN sites s ON s.id = m.site_id LEFT JOIN policies p ON p.id = m.policy_id
-             WHERE ?1 IS NULL OR m.site_id = ?1 ORDER BY s.name, m.name",
+             WHERE m.removed_at IS NULL AND (?1 IS NULL OR m.site_id = ?1) ORDER BY s.name, m.name",
         )?;
         m.query_map([site], |r| {
             let worst: Option<i64> = r.get(7)?;
