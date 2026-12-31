@@ -41,12 +41,20 @@ pub struct Registry {
     admission: MemoryRegistry,
     /// Tells the servers of open connections which endpoint ids were cut off.
     revocations: broadcast::Sender<EndpointId>,
+    /// Held by a machine's join from its read of the row to its admission, and by what cuts a machine off, so that a join
+    /// answered just before a removal isn't admitted just after it.
+    pub(crate) cutting: tokio::sync::Mutex<()>,
 }
 
 impl Registry {
     /// Loads admission from the tables: enrolled machines, and devices, operators and peers not revoked.
     pub fn load(db: Arc<Db>) -> Result<Arc<Registry>, RegistryError> {
-        let registry = Registry { db, admission: MemoryRegistry::default(), revocations: broadcast::Sender::new(64) };
+        let registry = Registry {
+            db,
+            admission: MemoryRegistry::default(),
+            revocations: broadcast::Sender::new(64),
+            cutting: tokio::sync::Mutex::new(()),
+        };
         let queries: [(&str, TokenKind); 4] = [
             (
                 "SELECT probe_endpoint_id, state = 'revoked' FROM machines WHERE probe_endpoint_id IS NOT NULL",

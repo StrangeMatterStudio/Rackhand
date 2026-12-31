@@ -103,8 +103,13 @@ impl Registry {
             ..Bound::default()
         };
         let (token, row) = tokens::issue(TokenKind::Agentless, Some(&add.site_id), &bound, created_by, now_ms)?;
-        writes.push(row);
-        self.db().writer().send(WriteCmd::Batch(writes)).await?;
+        let cmd = if add.attach.is_some() {
+            WriteCmd::MachineToken { machine_id: machine_id.clone(), token: row.row }
+        } else {
+            writes.push(row);
+            WriteCmd::Batch(writes)
+        };
+        self.db().writer().send(cmd).await?;
         Ok((machine_id, token))
     }
 

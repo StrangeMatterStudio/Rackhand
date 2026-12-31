@@ -25,10 +25,11 @@ Match Group administrators
         Mock Remove-HubAccount { $Calls.Add("remove $Name") }
         Mock Set-Transcription { $Calls.Add('transcription') }
         Mock Protect-Directory { }
+        Mock Stop-RackhandServices { $Calls.Add('stop'); 'RackhandProbe'; 'RackhandHelper' }
         Mock Install-Files { $Calls.Add('files') }
         Mock Invoke-Enroll { @{ machine_id = '01JTEST'; managed = 'true'; assistant = $Assistant } }.GetNewClosure()
         Mock Install-Service { $Calls.Add("service $Name") }
-        Mock Start-RackhandService { }
+        Mock Start-RackhandService { $Calls.Add("start $Name") }
         Mock Restart-Sshd { $Calls.Add("sshd restart") }
         Mock Get-SshdConfig { $Default }
         Mock Set-SshdConfigText { $Calls.Add('sshd_config') }
@@ -109,7 +110,15 @@ Describe 'Install.Tests' {
         Use-FakeMachine
         Invoke-Install | Should -Match '\(managed\)'
         $order = $Calls -join ' | '
-        $order | Should -Be 'openssh | files | account rackhand | account rackhand-ai | transcription | sshd_config | sshd restart | service RackhandHelper | service RackhandProbe'
+        $order | Should -Be 'openssh | stop | files | account rackhand | account rackhand-ai | transcription | sshd_config | sshd restart | service RackhandHelper | service RackhandProbe | start RackhandHelper | start RackhandProbe'
+    }
+
+    It 'a join that fails starts the services it stopped again' {
+        . $Install -NoRun -Ticket 'rackhand1:00' -Token 't'
+        Use-FakeMachine
+        Mock Invoke-Enroll { throw 'the join failed' }
+        { Invoke-Install } | Should -Throw '*the join failed*'
+        ($Calls -join ' | ') | Should -Be 'openssh | stop | files | start RackhandProbe | start RackhandHelper'
     }
 
     It 'without an assistant key the machine has no rackhand-ai' {

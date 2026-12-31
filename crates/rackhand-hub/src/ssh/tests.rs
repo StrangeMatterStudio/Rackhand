@@ -300,12 +300,12 @@ mod enroll_test {
 
         let test = EnrollTest::new(db.clone(), Arc::new(Scripted::default()));
         assert_eq!(test.run("web1").await, Some(Outcome::Passed));
-        test.passed("web1").await.unwrap();
+        test.passed("web1", None).await.unwrap();
         assert_eq!(state("web1"), "enrolled", "the pass enrolls it");
-        test.passed("web1").await.unwrap();
+        test.passed("web1", None).await.unwrap();
         assert_eq!(state("web1"), "enrolled", "again changes nothing");
         assert!(!test.due("web2") && test.run("web2").await.is_none(), "a revoked machine isn't tested");
-        test.passed("web2").await.unwrap();
+        test.passed("web2", None).await.unwrap();
         assert_eq!(state("web2"), "revoked", "a revoked machine stays revoked");
     }
 
@@ -345,6 +345,99 @@ mod enroll_test {
         assert!(!test.has_passed("web1"));
         event(&db, "web1", "machine.ssh_test_passed", 30).await;
         assert!(test.has_passed("web1"));
+    }
+
+    fn change(db: &Db, sql: &str) {
+        let path: String = db
+            .readers()
+            .with(|c| c.query_row("SELECT file FROM pragma_database_list WHERE name = 'main'", [], |r| r.get(0)))
+            .unwrap();
+        let c = rusqlite::Connection::open(path).unwrap();
+        c.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        c.execute_batch(sql).unwrap();
+    }
+
+    /// D236: also for a hub that restarted since the join, which remembers no join.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_result_from_before_the_machine_joined_again_does_not_count() {
+        let db = db("since");
+        machine_in(&db, "web1", "managed", "[]", Some("192.0.2.5"), "pending").await;
+        event(&db, "web1", "machine.ssh_test_passed", 10).await;
+        change(&db, "UPDATE machines SET enrolled_at = 20, probe_endpoint_id = 'e2'");
+        let test = EnrollTest::new(db.clone(), Arc::new(Scripted::default()));
+        assert!(test.due("web1") && !test.has_passed("web1"));
+        assert_eq!(test.waiting(), ["web1"]);
+        event(&db, "web1", "machine.ssh_test_passed", 30).await;
+        assert!(!test.due("web1") && test.has_passed("web1") && test.waiting().is_empty());
+    }
+
+    /// Runs `meanwhile` on the database during the first login.
+    struct Meanwhile(Arc<Db>, &'static str);
+
+    impl Login for Meanwhile {
+        fn run<'a>(
+            &'a self,
+            _: SocketAddr,
+            _: &'a str,
+            _: Identity,
+            _: &'a str,
+        ) -> BoxFuture<'a, Result<Output, SshError>> {
+            change(&self.0, self.1);
+            Box::pin(async { Ok(Output { exit_code: Some(0), stdout: Vec::new(), stderr: Vec::new() }) })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pass_does_not_enroll_a_machine_that_was_cut_off_or_joined_again_meanwhile() {
+        let db = db("meanwhile");
+        machine_in(&db, "web1", "managed", "[]", Some("192.0.2.5"), "pending").await;
+        let state = || -> String {
+            db.readers().with(|c| c.query_row("SELECT state FROM machines", [], |r| r.get(0))).unwrap()
+        };
+        for meanwhile in
+            ["UPDATE machines SET state = 'revoked'", "UPDATE machines SET probe_endpoint_id = 'e2', enrolled_at = 9"]
+        {
+            change(&db, "UPDATE machines SET state = 'pending', probe_endpoint_id = 'e1', enrolled_at = 5");
+            let test = EnrollTest::new(db.clone(), Arc::new(Meanwhile(db.clone(), meanwhile)));
+            let testing = test.begin("web1").unwrap();
+            assert_eq!(test.test("web1").await, None, "its result is dropped: {meanwhile}");
+            // even one that was already on its way to being recorded
+            let before = state();
+            test.passed("web1", testing.endpoint.as_deref()).await.unwrap();
+            assert_eq!((state(), before != "enrolled"), (before, true), "{meanwhile}");
+        }
+        test_passes_with_its_own_endpoint(&db).await;
+        assert_eq!(state(), "enrolled");
+    }
+
+    async fn test_passes_with_its_own_endpoint(db: &Arc<Db>) {
+        let test = EnrollTest::new(db.clone(), Arc::new(Scripted::default()));
+        let testing = test.begin("web1").unwrap();
+        assert_eq!(testing.endpoint.as_deref(), Some("e2"));
+        assert_eq!(test.test("web1").await, Some(Outcome::Passed));
+        test.passed("web1", testing.endpoint.as_deref()).await.unwrap();
+    }
+
+    /// A remote-mode machine answers only through its probe, and its address isn't tried instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_remote_mode_machine_is_tested_through_its_probe() {
+        struct Reach(Result<SocketAddr, String>);
+        impl crate::executor::RemoteReach for Reach {
+            fn reach<'a>(&'a self, machine: &'a str) -> Option<BoxFuture<'a, Result<SocketAddr, String>>> {
+                (machine == "far").then(|| Box::pin(async { self.0.clone() }) as BoxFuture<'a, _>)
+            }
+        }
+        let db = db("remote");
+        machine_in(&db, "far", "managed", "[\"hub\"]", Some("192.0.2.5"), "pending").await;
+        let login = Arc::new(Scripted::default());
+        let tunnel: SocketAddr = "127.0.0.1:4022".parse().unwrap();
+        let test = EnrollTest::new(db.clone(), login.clone()).with_remote(Arc::new(Reach(Ok(tunnel))));
+        assert_eq!(test.run("far").await, Some(Outcome::Passed));
+        assert_eq!(login.calls(), [("127.0.0.1:4022".to_string(), "rackhand", "true".to_string())]);
+        let test = EnrollTest::new(db.clone(), login.clone()).with_remote(Arc::new(Reach(Err("no tunnel".into()))));
+        let failed = Outcome::Failed { account: "rackhand", reason: "no tunnel".into() };
+        assert_eq!(test.run("far").await, Some(failed));
+        assert_eq!(login.calls().len(), 1, "the address isn't tried directly");
     }
 }
 

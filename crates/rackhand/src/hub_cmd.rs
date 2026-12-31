@@ -342,8 +342,15 @@ pub async fn run(config: &HubConfig) -> Result<(), String> {
             .with_bindings(bindings.clone())
             .with_greeted(greeted)
             .with_revocations(registry.revocations());
+    // tunnels: devices open them, and the hub's own SSH to a remote-mode machine goes through one (7.3.11); the endpoint is
+    // bound further down
+    let relay_urls: Vec<iroh::RelayUrl> = config.relays.iter().filter_map(|r| r.parse().ok()).collect();
+    let network = Arc::new(rackhand_hub::peers::tunnel::Network::deferred(relay_urls));
+    let forwards = Arc::new(rackhand_hub::peers::tunnel::Forwards::new(db.clone(), network.clone()));
     let pinned = rackhand_hub::ssh::enroll_test::Pinned { vault: vault.clone(), host_keys: host_keys.clone() };
-    let enroll_test = Arc::new(rackhand_hub::ssh::enroll_test::EnrollTest::new(db.clone(), Arc::new(pinned)));
+    let enroll_test = Arc::new(
+        rackhand_hub::ssh::enroll_test::EnrollTest::new(db.clone(), Arc::new(pinned)).with_remote(forwards.clone()),
+    );
     joins::spawn_enroll_tests(ingest.clone(), enroll_test.clone(), greeted_rx, joins::SSH_RETRY);
     let machines = Arc::new(patching::Machines { db: db.clone(), ingest: ingest.clone() });
     let node_key = rackhand_net::key::load_or_create(&config.node_key)
@@ -367,11 +374,6 @@ pub async fn run(config: &HubConfig) -> Result<(), String> {
             ..Default::default()
         },
     });
-    // tunnels: devices open them, and the hub's own SSH to a remote-mode machine goes through one (7.3.11); the endpoint is
-    // bound further down
-    let relay_urls: Vec<iroh::RelayUrl> = config.relays.iter().filter_map(|r| r.parse().ok()).collect();
-    let network = Arc::new(rackhand_hub::peers::tunnel::Network::deferred(relay_urls));
-    let forwards = Arc::new(rackhand_hub::peers::tunnel::Forwards::new(db.clone(), network.clone()));
     let transfer = Arc::new(rackhand_hub::executor::transfer_step::TransferStep::new(db.clone(), network.clone()));
     let executor = rackhand_hub::executor::Executor::new(vault.clone(), host_keys.clone())
         .with_other(Arc::new(steps(&db, &vault, &notify, &ingest, &probe_server, network.clone(), transfer.clone())))

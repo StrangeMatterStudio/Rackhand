@@ -123,6 +123,14 @@ function Invoke-Enroll([string]$Exe, [string[]]$Arguments) {
 }
 
 function Start-RackhandService([string]$Name) { Start-Service -Name $Name }
+
+# Stops the services that run the program, so that it can be replaced; gives the names of those that were running.
+function Stop-RackhandServices {
+    foreach ($name in @('RackhandProbe', 'RackhandHelper')) {
+        $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+        if ($service -and $service.Status -ne 'Stopped') { Stop-Service -Name $name -Force; $name }
+    }
+}
 function Restart-Sshd { Restart-Service -Name sshd }
 
 function Install-Service([string]$Name, [string]$Exe, [string]$Mode, [string]$Account) {
@@ -173,6 +181,7 @@ function Invoke-Install {
     $managed = -not $Monitor
     $work = Join-Path ([IO.Path]::GetTempPath()) ('rackhand-install-' + [guid]::NewGuid())
     New-Item -ItemType Directory -Force -Path $work | Out-Null
+    $stopped = @()
     try {
         # 1. the verifier, checked against this script's own SHA-256 for it
         $verifier = Join-Path $work 'rackhand-verify.exe'
@@ -191,6 +200,8 @@ function Invoke-Install {
         if ($managed) { Install-OpenSSHServer }
 
         # 4. the files, laid out as 7.3.3 says: the program where only administrators write, the data where the probe's account can
+        # Windows doesn't let a program that runs be replaced
+        $stopped = @(Stop-RackhandServices)
         Install-Files $work $Root
         $probeAccount = 'NT SERVICE\RackhandProbe'
         Protect-Directory $Data
@@ -231,7 +242,12 @@ function Invoke-Install {
         Start-RackhandService 'RackhandHelper'
         Start-RackhandService 'RackhandProbe'
         $access = if ($managed) { 'managed' } else { 'monitor' }
+        $stopped = @()
         Write-Output ("Rackhand: enrolled as machine {0} ({1})." -f $joined['machine_id'], $access)
+    } catch {
+        # a failed install leaves a machine that worked working
+        foreach ($name in $stopped) { try { Start-RackhandService $name } catch { Write-Warning "$name didn't start again: $($_.Exception.Message)" } }
+        throw
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }

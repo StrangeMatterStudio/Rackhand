@@ -1,7 +1,9 @@
 //! The hub's SSH test after a managed machine's first report (7.3.12, AC35): it logs in as `rackhand` and runs `true`
 //! and, unless the machine has role hub (D62), as `rackhand-ai` and runs `sudo -n true`, with the host key pinned from
 //! the join. A failure names the account. A machine is tested when its probe connects after a join, and from then on
-//! about once a minute while it reports, until a test passes. A managed machine stays `pending` from its join until a test passes (D84).
+//! about once a minute while it reports, until a test passes. A managed machine stays `pending` from its join until a test
+//! passes (D84). Only a result since the machine's enrollment counts: one from before it was cut off says nothing about the
+//! new join (D236).
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -15,6 +17,7 @@ use rackhand_store::Db;
 use super::client::{Output, SshError, run};
 use super::hostkeys::HostKeys;
 use super::keys::{Identity, load_or_create};
+use crate::executor::RemoteReach;
 use crate::vault::Vault;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -71,11 +74,18 @@ struct Target {
     managed: bool,
     hub_role: bool,
     address: Option<String>,
+    endpoint: Option<String>,
+    enrolled_at: Option<i64>,
 }
+
+/// What the machine's last test recorded: the event kind, and a failure's account and reason.
+type Recorded = (String, Option<String>, Option<String>);
 
 pub struct EnrollTest {
     db: Arc<Db>,
     login: Arc<dyn Login>,
+    /// How a remote-mode machine's SSH server is reached (through its probe).
+    remote: Option<Arc<dyn RemoteReach>>,
     /// Machines that joined since their last test.
     joined: Mutex<HashSet<String>>,
     /// Machines being tested now.
@@ -87,6 +97,8 @@ pub struct EnrollTest {
 pub struct Testing<'a> {
     set: &'a Mutex<HashSet<String>>,
     machine: &'a str,
+    /// The probe endpoint the machine had when its test began.
+    pub endpoint: Option<String>,
 }
 
 impl Drop for Testing<'_> {
@@ -132,7 +144,13 @@ fn judged(id: Identity, command: &str, result: Result<Output, SshError>) -> Opti
 
 impl EnrollTest {
     pub fn new(db: Arc<Db>, login: Arc<dyn Login>) -> EnrollTest {
-        EnrollTest { db, login, joined: Mutex::default(), testing: Mutex::default() }
+        EnrollTest { db, login, remote: None, joined: Mutex::default(), testing: Mutex::default() }
+    }
+
+    /// How machines in remote mode are reached: through a tunnel to their probe (7.3.7).
+    pub fn with_remote(mut self, remote: Arc<dyn RemoteReach>) -> EnrollTest {
+        self.remote = Some(remote);
+        self
     }
 
     /// A machine joined (or joined again): its next report is tested.
@@ -148,10 +166,39 @@ impl EnrollTest {
             .readers()
             .with(|c| {
                 c.query_row(
-                    "SELECT access = 'managed', EXISTS (SELECT 1 FROM json_each(roles) WHERE value = 'hub'), address
+                    "SELECT access = 'managed', EXISTS (SELECT 1 FROM json_each(roles) WHERE value = 'hub'), address,
+                            probe_endpoint_id, enrolled_at
                      FROM machines WHERE id = ?1 AND state IN ('pending', 'enrolled')",
                     [machine_id],
-                    |r| Ok(Target { managed: r.get(0)?, hub_role: r.get(1)?, address: r.get(2)? }),
+                    |r| {
+                        Ok(Target {
+                            managed: r.get(0)?,
+                            hub_role: r.get(1)?,
+                            address: r.get(2)?,
+                            endpoint: r.get(3)?,
+                            enrolled_at: r.get(4)?,
+                        })
+                    },
+                )
+                .optional()
+            })
+            .ok()
+            .flatten()
+    }
+
+    /// The machine's last test since it enrolled.
+    fn last(&self, machine_id: &str) -> Option<Recorded> {
+        use rusqlite::OptionalExtension;
+        self.db
+            .readers()
+            .with(|c| {
+                c.query_row(
+                    "SELECT e.kind, json_extract(e.data, '$.account'), json_extract(e.data, '$.reason')
+                     FROM events e JOIN machines m ON m.id = e.machine_id
+                     WHERE e.machine_id = ?1 AND e.kind IN (?2, ?3) AND e.at_ms >= COALESCE(m.enrolled_at, 0)
+                     ORDER BY e.at_ms DESC LIMIT 1",
+                    [machine_id, PASSED, FAILED],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
             })
@@ -160,21 +207,7 @@ impl EnrollTest {
     }
 
     fn last_passed(&self, machine_id: &str) -> bool {
-        use rusqlite::OptionalExtension;
-        let last: Option<String> = self
-            .db
-            .readers()
-            .with(|c| {
-                c.query_row(
-                    "SELECT kind FROM events WHERE machine_id = ?1 AND kind IN (?2, ?3) ORDER BY at_ms DESC LIMIT 1",
-                    [machine_id, PASSED, FAILED],
-                    |r| r.get(0),
-                )
-                .optional()
-            })
-            .ok()
-            .flatten();
-        last.as_deref() == Some(PASSED)
+        self.last(machine_id).is_some_and(|(kind, ..)| kind == PASSED)
     }
 
     /// Whether the machine's report now should be followed by a test: a managed machine that joined since its last
@@ -205,43 +238,18 @@ impl EnrollTest {
 
     /// Whether `outcome` is the failure the machine's last test already recorded.
     pub fn already_recorded(&self, machine_id: &str, outcome: &Outcome) -> bool {
-        use rusqlite::OptionalExtension;
         let Outcome::Failed { account, reason } = outcome else { return false };
-        let last: Option<(String, Option<String>, Option<String>)> = self
-            .db
-            .readers()
-            .with(|c| {
-                c.query_row(
-                    "SELECT kind, json_extract(data, '$.account'), json_extract(data, '$.reason') FROM events
-                     WHERE machine_id = ?1 AND kind IN (?2, ?3) ORDER BY at_ms DESC LIMIT 1",
-                    [machine_id, PASSED, FAILED],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-            })
-            .ok()
-            .flatten();
-        last.is_some_and(|(k, a, r)| k == FAILED && a.as_deref() == Some(*account) && r.as_deref() == Some(reason))
+        self.last(machine_id)
+            .is_some_and(|(k, a, r)| k == FAILED && a.as_deref() == Some(*account) && r.as_deref() == Some(reason))
     }
 
-    /// The machine passed its test: a pending machine is enrolled (D84).
-    pub async fn passed(&self, machine_id: &str) -> Result<(), rackhand_store::StoreError> {
-        use rusqlite::OptionalExtension;
-        let state: Option<String> = self
-            .db
-            .readers()
-            .with(|c| c.query_row("SELECT state FROM machines WHERE id = ?1", [machine_id], |r| r.get(0)).optional())?;
-        if state.as_deref() != Some("pending") {
-            return Ok(());
-        }
-        let update = rackhand_store::RowUpdate {
-            table: "machines",
-            key: ("id", rusqlite::types::Value::Text(machine_id.into())),
-            set: [("state", rusqlite::types::Value::Text("enrolled".into()))].into_iter().collect(),
+    /// The machine passed its test with this probe endpoint: if it is still pending with it, it is enrolled (D84).
+    pub async fn passed(&self, machine_id: &str, endpoint: Option<&str>) -> Result<(), rackhand_store::StoreError> {
+        let cmd = rackhand_store::WriteCmd::EnrollPending {
+            machine_id: machine_id.into(),
+            endpoint: endpoint.map(str::to_string),
         };
-        let change = rackhand_store::RegistryChange { updates: vec![update], ..Default::default() };
-        self.db.writer().send(rackhand_store::WriteCmd::RegistryChange(change)).await?;
-        Ok(())
+        self.db.writer().send(cmd).await.map(|_| ())
     }
 
     /// Tests the machine; none for a machine that isn't managed, or that is being tested already.
@@ -260,24 +268,43 @@ impl EnrollTest {
         if !self.testing.lock().unwrap_or_else(|e| e.into_inner()).insert(machine_id.to_string()) {
             return None;
         }
-        Some(Testing { set: &self.testing, machine: machine_id })
+        let endpoint = self.target(machine_id).and_then(|t| t.endpoint);
+        Some(Testing { set: &self.testing, machine: machine_id, endpoint })
     }
 
-    /// The test itself, for a machine [`begin`](Self::begin) holds; none for a machine that isn't managed.
+    /// The test itself, for a machine [`begin`](Self::begin) holds; none for a machine that isn't managed, or
+    /// that was cut off or joined again meanwhile, about which the logins say nothing any more.
     pub async fn test(&self, machine_id: &str) -> Option<Outcome> {
         // this is the test that follows the join
         self.joined.lock().unwrap_or_else(|e| e.into_inner()).remove(machine_id);
         let target = self.target(machine_id).filter(|t| t.managed)?;
-        let Some(addr) = target.address.as_deref().and_then(addr) else {
-            let reason = "the machine has no address the hub can reach (it joined through a relay)".to_string();
-            return Some(Outcome::Failed { account: Identity::Automation.user(), reason });
+        let outcome = self.log_in(machine_id, &target).await;
+        let now = self.target(machine_id)?;
+        (now.endpoint == target.endpoint && now.enrolled_at == target.enrolled_at).then_some(outcome)
+    }
+
+    async fn log_in(&self, machine_id: &str, target: &Target) -> Outcome {
+        let unreachable = |reason: String| Outcome::Failed { account: Identity::Automation.user(), reason };
+        let addr = match self.remote.as_ref().and_then(|r| r.reach(machine_id)) {
+            Some(through_probe) => match through_probe.await {
+                Ok(addr) => addr,
+                Err(e) => return unreachable(e),
+            },
+            None => match target.address.as_deref().and_then(addr) {
+                Some(addr) => addr,
+                None => {
+                    return unreachable(
+                        "the machine has no address the hub can reach (it joined through a relay)".to_string(),
+                    );
+                }
+            },
         };
         for (id, command) in logins(target.hub_role) {
             let result = self.login.run(addr, machine_id, id, command).await;
             if let Some(failed) = judged(id, command, result) {
-                return Some(failed);
+                return failed;
             }
         }
-        Some(Outcome::Passed)
+        Outcome::Passed
     }
 }

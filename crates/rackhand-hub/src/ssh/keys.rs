@@ -60,6 +60,12 @@ fn next_name(id: Identity, machine: &str) -> String {
     format!("{}.next", machine_name(id, machine))
 }
 
+/// The Vault names of every key only `machine` uses.
+pub fn machine_secrets(machine: &str) -> Vec<String> {
+    let both = |id| [machine_name(id, machine), next_name(id, machine)];
+    [Identity::Automation, Identity::Assistant].into_iter().flat_map(both).collect()
+}
+
 /// A key kept under `name`; none when nothing is stored there (or what is stored is empty).
 fn stored(vault: &Vault, name: &str) -> Result<Option<PrivateKey>, KeyError> {
     let Ok(secret) = vault.get(name) else { return Ok(None) };

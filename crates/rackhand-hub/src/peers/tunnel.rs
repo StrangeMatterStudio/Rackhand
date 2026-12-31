@@ -192,19 +192,21 @@ impl Forwards {
         Forwards { db, backend, listeners: tokio::sync::Mutex::new(Default::default()) }
     }
 
-    async fn listener(&self, target: Target) -> Result<SocketAddr, String> {
+    /// The listener looks the machine up for each connection, so it follows a new join and ends with a removal.
+    async fn listener(&self, machine_id: &str) -> Result<SocketAddr, String> {
         let mut listeners = self.listeners.lock().await;
-        if let Some(addr) = listeners.get(&target.id) {
+        if let Some(addr) = listeners.get(machine_id) {
             return Ok(*addr);
         }
         let tcp =
             tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.map_err(|e| e.to_string())?;
         let addr = tcp.local_addr().map_err(|e| e.to_string())?;
         let backend = self.backend.clone();
-        let for_machine = target.clone();
+        let (db, id) = (self.db.clone(), machine_id.to_string());
         tokio::spawn(async move {
             while let Ok((mut local, _)) = tcp.accept().await {
-                let (backend, target) = (backend.clone(), for_machine.clone());
+                let Some(target) = joined(&db, &id).filter(|t| t.mode == "remote") else { continue };
+                let backend = backend.clone();
                 tokio::spawn(async move {
                     if let Ok(mut remote) = backend.open(&target, 22).await {
                         let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
@@ -212,18 +214,23 @@ impl Forwards {
                 });
             }
         });
-        listeners.insert(target.id, addr);
+        listeners.insert(machine_id.to_string(), addr);
         Ok(addr)
     }
 }
 
 impl RemoteReach for Forwards {
     fn reach<'a>(&'a self, machine_id: &'a str) -> Option<BoxFuture<'a, Result<SocketAddr, String>>> {
-        let target = target(&self.db, machine_id)?;
-        if target.mode != "remote" {
+        // a remote-mode machine that was cut off is still one: its address is never tried directly instead
+        if target_in(&self.db, machine_id, &["pending", "enrolled", "revoked"])?.mode != "remote" {
             return None;
         }
-        Some(Box::pin(async move { self.listener(target).await }))
+        Some(Box::pin(async move {
+            if joined(&self.db, machine_id).is_none() {
+                return Err("the machine's probe was cut off; it needs its new join command".into());
+            }
+            self.listener(machine_id).await
+        }))
     }
 }
 
@@ -250,12 +257,22 @@ pub(crate) fn resolve_machine(db: &Db, named: &[u8]) -> Option<String> {
 
 /// A machine of this site that has enrolled.
 pub(crate) fn target(db: &Db, machine_id: &str) -> Option<Target> {
+    target_in(db, machine_id, &["enrolled"])
+}
+
+/// One the hub's own SSH may reach: also a machine that has joined and waits for its SSH test (D84).
+fn joined(db: &Db, machine_id: &str) -> Option<Target> {
+    target_in(db, machine_id, &["pending", "enrolled"])
+}
+
+fn target_in(db: &Db, machine_id: &str, states: &[&str]) -> Option<Target> {
     db.readers()
         .with(|c| {
             c.query_row(
                 "SELECT m.id, m.mode, m.access, m.address, m.probe_endpoint_id FROM machines m
-                 JOIN sites s ON s.id = m.site_id WHERE m.id = ?1 AND s.is_local = 1 AND m.state = 'enrolled'",
-                [machine_id],
+                 JOIN sites s ON s.id = m.site_id
+                 WHERE m.id = ?1 AND s.is_local = 1 AND m.state IN (SELECT value FROM json_each(?2))",
+                [machine_id, &serde_json::json!(states).to_string()],
                 |r| {
                     Ok(Target {
                         id: r.get(0)?,

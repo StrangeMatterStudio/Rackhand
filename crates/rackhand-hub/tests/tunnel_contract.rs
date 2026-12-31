@@ -343,3 +343,46 @@ async fn the_hubs_own_ssh_to_a_remote_machine_goes_through_the_probe() {
     assert_eq!(again, addr);
     let _ = (&env.probe, &env.hub);
 }
+
+/// D236: the hub's way to a remote-mode machine follows it to its new key, and there is none while it is cut off.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hubs_own_ssh_follows_a_remote_machine_that_joins_again() {
+    let env = env("rejoined").await;
+    let far = id(FAR);
+    let set = |state: &str, endpoint: String| {
+        let set = [("state", Value::Text(state.into())), ("probe_endpoint_id", Value::Text(endpoint))];
+        let update = rackhand_store::RowUpdate {
+            table: "machines",
+            key: ("id", Value::Text(id(FAR))),
+            set: set.into_iter().collect(),
+        };
+        let change = rackhand_store::RegistryChange { updates: vec![update], ..Default::default() };
+        let writer = env.db.writer();
+        async move { writer.send(WriteCmd::RegistryChange(change)).await }
+    };
+    // through the listener, whatever the answer: what comes back, or nothing when it is closed
+    let ask = |addr: std::net::SocketAddr| async move {
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _ = tcp.write_all(b"SSH").await;
+        let mut got = [0u8; 3];
+        tokio::time::timeout(Duration::from_secs(10), tcp.read_exact(&mut got)).await.expect("an end").is_ok()
+    };
+    let addr = env.forwards.reach(&far).expect("remote mode").await.unwrap();
+    assert!(ask(addr).await);
+
+    set("revoked", env.probe.id().to_string()).await.unwrap();
+    let refused = env.forwards.reach(&far).expect("still remote mode, so its address isn't tried").await;
+    assert!(refused.unwrap_err().contains("cut off"));
+    assert!(!ask(addr).await, "nor does the listener that is there reach it");
+
+    let relay = env.probe_addr.addrs.iter().find_map(|a| match a {
+        TransportAddr::Relay(url) => Some(url.clone()),
+        _ => None,
+    });
+    let again = rackhand_net::testing::endpoint(&relay.unwrap(), &[alpn::TUNNEL]).await;
+    let _task = rackhand_probe::remote::spawn(again.clone(), env.hub.id(), bytes(&far).try_into().unwrap(), env.ssh.0);
+    env.probe.close().await; // the old one can't be what answers
+    set("pending", again.id().to_string()).await.unwrap();
+    assert_eq!(env.forwards.reach(&far).expect("remote mode").await.unwrap(), addr);
+    assert!(ask(addr).await, "through the new key, for the SSH test that enrolls it");
+}
