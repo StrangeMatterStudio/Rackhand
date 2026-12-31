@@ -265,9 +265,9 @@ pub(super) async fn remove(web: &Web, ctx: &Ctx) -> Response<Body> {
     }
     let left = match (installed, windows) {
         (false, _) => "",
-        (true, false) => " Until you uninstall it there, its probe keeps trying to connect, and is refused.",
+        (true, false) => " Its probe stops once the hub refuses it, and stays installed until you uninstall it there.",
         (true, true) => {
-            " Rackhand has no uninstall command for Windows yet, so its services stay there; the hub refuses its probe."
+            " Its probe stops once the hub refuses it. Rackhand has no uninstall command for Windows yet, so its services stay there."
         }
     };
     let page = super::add::AddDone {

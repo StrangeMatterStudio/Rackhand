@@ -526,6 +526,10 @@ pub(super) fn incident(web: &Web, ctx: &Ctx) -> Response<Body> {
 #[template(path = "site.html")]
 struct SitePage {
     shell: Shell,
+    /// Where adding a machine here starts, offered to an admin at this hub's own site; empty otherwise.
+    add: String,
+    /// What an empty list says, which offers the same.
+    empty: String,
     q: String,
     machines: Vec<super::overview::MachineRow>,
 }
@@ -549,7 +553,13 @@ pub(super) fn site(web: &Web, ctx: &Ctx) -> Response<Body> {
             let machines = super::overview::machines(web, ctx.now_ms, Some(&id)).unwrap_or_default();
             let machines = machines.into_iter().filter(|m| m.matches(&q)).collect();
             let shell = Shell::at(web, ctx, &name, &format!("/sites/{name}"));
-            html(StatusCode::OK, SitePage { shell, q, machines }.render())
+            let adds = shell.adds && super::add::local_site(web).is_some_and(|local| local == id);
+            let add = if adds { format!("/add?add=machine&from=/sites/{name}") } else { String::new() };
+            let mut empty = String::from("No machines at this site yet.");
+            if adds {
+                empty += &format!(" <a href=\"{}\">Add a machine</a>", ui::escape(&add));
+            }
+            html(StatusCode::OK, SitePage { shell, add, empty, q, machines }.render())
         }
         Ok(None) => super::peers::site(web, ctx, key).unwrap_or_else(|| status(StatusCode::NOT_FOUND, "No such site")),
         Err(_) => status(StatusCode::INTERNAL_SERVER_ERROR, "The database couldn't be read"),

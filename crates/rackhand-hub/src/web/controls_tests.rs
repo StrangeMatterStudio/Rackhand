@@ -414,7 +414,13 @@ async fn uninstalling_is_explained_for_each_kind() {
     let monitor = ("access", word("monitor"));
     let command = "rackhand-probe uninstall";
     for (n, columns, asked, after, uninstall) in [
-        (1, with(&[monitor]), "The next page has the command that does", "keeps trying to connect", true),
+        (
+            1,
+            with(&[monitor]),
+            "The next page has the command that does",
+            "stays installed until you uninstall it",
+            true,
+        ),
         (2, with(&[("kind", word("windows"))]), "no uninstall command for Windows", "its services stay there", false),
         (3, vec![], "It never joined, and its join command stops working", "its name can be used again", false),
         (4, vec![("kind", word("appliance"))], "Nothing is installed on it", "its name can be used again", false),
@@ -436,4 +442,50 @@ async fn uninstalling_is_explained_for_each_kind() {
         let text = plain(&html);
         assert!(text.contains(after) && text.contains(command) == uninstall, "{name}: {text}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_is_added_from_its_site_and_leads_back_there() {
+    let (app, admin, _) = ready("controls-site").await;
+    let other =
+        [("id", word("s2")), ("name", word("office")), ("is_local", Value::Integer(0)), ("timezone", word("UTC"))];
+    insert(&app, "sites", &other).await;
+    let link = "href=\"/add?add=machine&#38;from=/sites/home\"";
+    assert!(see(&app, "/sites/home", &admin).await.contains(link), "the button");
+    assert!(!see(&app, "/sites/office", &admin).await.contains("?add=machine"), "another hub's site adds there");
+    for role in [Role::Viewer, Role::Responder] {
+        let cookie = session_for(&app.db, role).await;
+        assert!(!see(&app, "/sites/home", &cookie).await.contains("?add=machine"), "admins only");
+    }
+
+    let back = |html: &str| {
+        let dialog = block(html, "<dialog", "</dialog>");
+        let cancel = &dialog[..dialog.find("data-close").unwrap()];
+        let href = &cancel[cancel.rfind("href=\"").unwrap() + 6..];
+        let data = block(dialog, "data-back=\"", "\" ");
+        assert_eq!(&data[11..], &href[..href.find('"').unwrap()], "Escape and Cancel lead to the same page");
+        data[11..].to_string()
+    };
+    assert_eq!(back(&see(&app, "/add?add=machine&from=/sites/home", &admin).await), "/sites/home");
+    for other in
+        ["", "&from=", "&from=/sites/office", "&from=/users", "&from=https://example.com", "&from=//example.com"]
+    {
+        assert_eq!(back(&see(&app, &format!("/add?add=machine{other}"), &admin).await), "/add", "{other}");
+    }
+
+    // a refused form keeps the way back, and the page with the command has it
+    let fields =
+        |name| [("name", name), ("os", "linux"), ("access", "managed"), ("mode", "local"), ("from", "/sites/home")];
+    let (code, html) = submit(&app, &admin, "/add/machine", &fields("not a name")).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(back(&html), "/sites/home");
+    assert_eq!(field(&html, "from"), "/sites/home");
+    let (code, html) = submit(&app, &admin, "/add/machine", &fields("web2")).await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(html.contains("href=\"/sites/home\">Back to home</a>"), "{html}");
+    let mut elsewhere = fields("web3");
+    elsewhere[4].1 = "https://example.com";
+    let (code, html) = submit(&app, &admin, "/add/machine", &elsewhere).await;
+    assert_eq!(code, StatusCode::OK);
+    assert!(html.contains("href=\"/add\">Back to Add</a>") && !html.contains("example.com"), "{html}");
 }

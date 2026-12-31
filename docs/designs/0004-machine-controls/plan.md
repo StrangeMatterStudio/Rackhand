@@ -16,7 +16,7 @@ Local runs are in WSL Ubuntu, from a clone on its own file system, with the targ
 | S5 | Removed machines left out: Actions, Incidents, service checks, MCP, linked hubs, guest binding, Overview, site, Find, window picker, `/metrics` | One test for each row of the "Afterwards" table | 3 | Done: 8 new tests, one for each place, seen failing with the filters taken out; then every `rackhand-hub` test (630 of 632, and the 2 whose own expectations were wrong after correcting them); clippy and arch-check clean |
 | S6 | Dashboard: the "Join command" card, its dialog, `POST /machines/{id}/rejoin` | Permission and CSRF tests through the route table; dialog text for joined and never joined; step-up and its return; the page with the command; Pending, then Revoked; refusals; the audit row without the token | 4, 7 | Done: 6 new tests seen failing with the behavior taken out, then every dashboard and Registry test (162); clippy and arch-check clean |
 | S7 | Dashboard: remove, its dialog, `POST /machines/{id}/remove`, the page after it, the removed machine's page | As S6, with every refusal shown on the page, the uninstall note per system, and no actions offered on, or accepted for, a removed machine | 3, 7 | Done: 4 new tests seen failing with the behavior taken out, then every dashboard, Incidents and `rackhand` test (274, one of them after its own mistake was corrected); clippy and arch-check clean |
-| S8 | Dashboard: the site page's button and `from` | Admin, viewer, a peer's site; Cancel and the result lead back; any other `from` is ignored | 6 | |
+| S8 | Dashboard: the site page's button and `from` | Admin, viewer, a peer's site; Cancel and the result lead back; any other `from` is ignored | 6 | Done: the new test seen failing with `from` and the site check taken out, then every dashboard test (156); clippy and arch-check clean |
 | S9 | Documents: `docs/machines.md`, `docs/lab-checklist.md`, `0001-architecture` with D235 to D237 | Read against the built pages; `cargo xtask ci lint` | 7 | |
 | S10 | The whole: run the hub and a probe end to end, look at the pages, open the pull request | `cargo xtask ci lint`, `clippy`, `unit`, `builds`, `win`, `it`; a built hub and probe in containers: join, new command, old one refused, join again, remove, add again; the machine, site and result pages at phone and desktop widths, light and dark; CI green on the pull request, then one run with `-f long=true` (the end of this group of tasks) | 8 | |
 
@@ -39,3 +39,5 @@ Recorded here as they happen, with the date and why.
   does; it would otherwise show an old failure for a machine that is joining again.
 - 2026-12-31, S7: the dialog names the `unenroll` runbook only where it applies (managed Linux and Alpine), and says for
   the others what there is to do instead.
+- the site page's empty list offers adding too, as before, but leads where the button does and only where the button is;
+  it used to offer a viewer a page they can't open.

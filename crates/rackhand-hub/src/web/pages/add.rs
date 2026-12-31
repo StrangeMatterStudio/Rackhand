@@ -26,6 +26,8 @@ struct AddPage<'a> {
     shell: Shell,
     /// The dialog that is open, by its form.
     open: String,
+    /// Where the machine form leads back to.
+    from: String,
     csrf: &'a str,
     machine: Form,
     /// The appliance forms: driver, title, form.
@@ -114,6 +116,18 @@ pub(super) fn local_site(web: &Web) -> Option<String> {
     web.0.db.readers().with(|c| c.query_row("SELECT id FROM sites WHERE is_local = 1", [], |r| r.get(0))).ok()
 }
 
+/// The page the machine form was opened from, and what it is called: this hub's own site, or the Add page for anything
+/// else the address says.
+fn origin(web: &Web, ctx: &Ctx) -> (String, String) {
+    let from = ctx.query.get("from").or_else(|| ctx.form.get("from"));
+    let site: Option<String> =
+        web.0.db.readers().with(|c| c.query_row("SELECT name FROM sites WHERE is_local = 1", [], |r| r.get(0))).ok();
+    match site.map(|name| (format!("/sites/{name}"), name)) {
+        Some((page, name)) if from == Some(&page) => (page, name),
+        _ => ("/add".into(), "Add".into()),
+    }
+}
+
 /// How long a machine stays in the Add page's list.
 const RECENT_MS: i64 = 86_400_000;
 
@@ -143,6 +157,7 @@ pub(super) fn show(web: &Web, ctx: &Ctx, code: StatusCode, mut sent: Option<Form
     let page = AddPage {
         shell: Shell::at(web, ctx, "Add", "/add"),
         open,
+        from: origin(web, ctx).0,
         csrf: &ctx.csrf,
         machine: Form::blank("add-machine", MACHINE).or_sent(&mut sent),
         appliances: super::appliance::forms(web, &mut sent),
@@ -274,12 +289,13 @@ pub(super) async fn machine(web: &Web, ctx: &Ctx) -> Response<Body> {
     if let Err(e) = web.0.audit.append(&user.name, "machine.added", Some(&id), &data.to_string()).await {
         tracing::error!(error = %e, "audit");
     }
+    let (back, called) = origin(web, ctx);
     let page = AddDone {
         shell: Shell::at(web, ctx, &format!("Install the probe on {name}"), "/add"),
         lines,
         note: "The command works once, for 60 minutes. Run it on the machine. It shows on the Overview once its probe connects."
             .into(),
-        back: ("/add".into(), "Back to Add".into()),
+        back: (back, format!("Back to {called}")),
     };
     html(StatusCode::OK, page.render())
 }

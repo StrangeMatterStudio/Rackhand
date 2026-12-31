@@ -1,13 +1,13 @@
 {% extends "base.html" %}
 {% block content %}
-{% if open == "machine" %}{{ crate::web::ui::dialog("Add a machine", "/add")|safe }}
+{% if open == "machine" %}{{ crate::web::ui::dialog("Add a machine", from)|safe }}
 <form method="post" action="/add/machine" novalidate data-check>
 <div class="d-b">
-{{ machine.hidden(csrf)|safe }}
+{{ machine.hidden(csrf)|safe }}{% if from != "/add" %}<input type="hidden" name="from" value="{{ from }}">{% endif %}
 {{ machine.problems()|safe }}
 {{ machine.all_fields()|safe }}
 </div>
-<div class="d-f"><button type="submit" class="primary">Make the install command</button><a class="btn" href="/add" data-close>Cancel</a></div>
+<div class="d-f"><button type="submit" class="primary">Make the install command</button><a class="btn" href="{{ from }}" data-close>Cancel</a></div>
 </form></dialog>{% endif %}
 
 {% for (driver, title, form) in appliances %}{% if open == *driver %}{{ crate::web::ui::dialog(format!("Add {title}"), "/add")|safe }}

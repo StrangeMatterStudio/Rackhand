@@ -958,7 +958,8 @@ async fn counts_and_offers_are_worded_right() {
     let html = see(&app, "/", &admin).await;
     assert!(html.contains("aria-label=\"Menu: 1 open incident\""), "{}", block(&html, "<header", "</header>"));
     let html = see(&app, "/sites/home", &admin).await;
-    assert!(html.contains("<a href=\"/add\">Add a machine</a>"), "{html}");
+    let list = block(&html, "<section class=\"card list\"", "</section>");
+    assert!(list.contains("from=/sites/home\">Add a machine</a>"), "{list}");
 }
 
 /// Someone new can tell what each choice is for, and what a page's words mean, without leaving the page.
