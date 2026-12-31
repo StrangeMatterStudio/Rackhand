@@ -43,8 +43,8 @@ machine. The hub can't raise a machine from `monitor` to `managed` by itself; th
 
 On the dashboard, open **Add**, choose **Machine**, and fill in the system (Linux, Alpine or Windows), the name, the
 access level, the mode and, for a machine that isn't an ordinary server, its role (`hub`, `hypervisor`, `operator`,
-`relay`, `storage`, `network` or `desktop`). A hub's own host gets the role `hub`, so it never gets the assistant's
-account. The hub shows the install command. It carries two values:
+`relay`, `storage`, `network` or `desktop`). It gets no role unless you pick one. A hub's own host gets the role `hub`,
+so it never gets the assistant's account. The hub shows the install command. It carries two values:
 
 - the **ticket**, which names the hub's endpoint id (its public key), addresses and relays. The probe pins that id, so
   it only ever talks to this hub.

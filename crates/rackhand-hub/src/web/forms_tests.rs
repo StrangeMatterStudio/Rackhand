@@ -111,6 +111,30 @@ async fn add_machine_shows_every_problem_on_its_form() {
     kept(&html, "add-machine", "name", "web1");
 }
 
+/// A browser sends a list's selected choice, or its first one: a role nobody picked must not be one that changes how
+/// the machine is treated.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_gets_no_role_unless_one_is_picked() {
+    let (app, admin) = admin_app("forms-no-role").await;
+    let html = text(send(&app.router, get("/add?add=machine", &admin)).await).await;
+    let select = control(&html, "add-machine", "role");
+    let list = &html[html.find(&select).unwrap()..];
+    let list = &list[..list.find("</select>").unwrap()];
+    let options: Vec<&str> = list.split("<option ").skip(1).collect();
+    let sent = options.iter().find(|o| o.contains(" selected")).unwrap_or(&options[0]);
+    assert!(sent.starts_with("value=\"\"") && sent.contains(">No role<"), "what an untouched list sends: {list}");
+    assert!(options.iter().any(|o| o.starts_with("value=\"hub\"")), "a hub host can still be picked: {list}");
+    let fields =
+        |name, role| [("name", name), ("os", "linux"), ("access", "managed"), ("mode", "local"), ("role", role)];
+    assert_eq!(submit(&app, &admin, "/add/machine", &fields("web1", "")).await.0, StatusCode::OK);
+    assert_eq!(submit(&app, &admin, "/add/machine", &fields("hub1", "hub")).await.0, StatusCode::OK);
+    let roles = |name: &str| -> String {
+        let one = "SELECT roles FROM machines WHERE name = ?1";
+        app.db.readers().with(|c| c.query_row(one, [name], |r| r.get(0))).unwrap()
+    };
+    assert_eq!((roles("web1").as_str(), roles("hub1").as_str()), ("[]", "[\"hub\"]"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn add_appliance_shows_every_problem_on_the_form_of_its_driver() {
     let (app, admin) = admin_app("forms-appliance").await;
