@@ -120,6 +120,13 @@ pub enum WriteCmd {
     PutWindow(Row),
     // Registry, Peers, Assist, MCP, Web
     RegistryChange(RegistryChange),
+    RemoveMachine(crate::machines::RemoveMachine),
+    RejoinMachine(crate::machines::RejoinMachine),
+    /// A join token for a machine that must be enrolled when it is stored.
+    MachineToken {
+        machine_id: String,
+        token: Row,
+    },
     PutPeerSummary(Row),
     PutJobToken(Row),
     PutMcpKey(Row),
@@ -186,6 +193,9 @@ impl WriteCmd {
             PutQuarantineRule,
             PutWindow,
             RegistryChange,
+            RemoveMachine,
+            RejoinMachine,
+            MachineToken,
             PutPeerSummary,
             PutJobToken,
             PutMcpKey,
@@ -233,6 +243,8 @@ pub enum StoreError {
     /// A conditional update found the row no longer in the state it needed (decided, used).
     #[error("conflict: {0}")]
     Conflict(&'static str),
+    #[error("refused: {0}")]
+    Refused(#[from] crate::machines::MachineRefusal),
     #[error(transparent)]
     Series(#[from] crate::series::SeriesError),
     #[error(transparent)]
@@ -289,7 +301,7 @@ fn check_ident(s: &str) -> Result<(), StoreError> {
     }
 }
 
-fn write_row(tx: &rusqlite::Transaction<'_>, w: &RowWrite) -> Result<usize, StoreError> {
+pub(crate) fn write_row(tx: &rusqlite::Transaction<'_>, w: &RowWrite) -> Result<usize, StoreError> {
     check_ident(w.table)?;
     let cols: Vec<&str> = w.row.keys().copied().collect();
     for c in &cols {
@@ -492,6 +504,16 @@ fn level_guard(conn: &Connection, cmd: &WriteCmd) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// A removed machine's row doesn't change any more, whatever asks (D235).
+fn refuse_removed(tx: &rusqlite::Transaction<'_>, u: &RowUpdate) -> Result<(), StoreError> {
+    if let ("machines", ("id", Value::Text(id))) = (u.table, &u.key) {
+        if crate::machines::removed(tx, id)? {
+            return Err(crate::machines::MachineRefusal::Removed.into());
+        }
+    }
+    Ok(())
+}
+
 fn apply(conn: &mut Connection, cmd: WriteCmd) -> Result<usize, StoreError> {
     level_guard(conn, &cmd)?;
     match cmd {
@@ -552,11 +574,15 @@ fn apply(conn: &mut Connection, cmd: WriteCmd) -> Result<usize, StoreError> {
                 n += write_row(&tx, w)?;
             }
             for u in &change.updates {
+                refuse_removed(&tx, u)?;
                 n += update_row(&tx, u)?;
             }
             tx.commit()?;
             Ok(n)
         }
+        WriteCmd::RemoveMachine(cmd) => crate::machines::remove(conn, &cmd),
+        WriteCmd::RejoinMachine(cmd) => crate::machines::rejoin(conn, cmd),
+        WriteCmd::MachineToken { machine_id, token } => crate::machines::token_for_enrolled(conn, &machine_id, token),
         WriteCmd::CreateApproval(row) => {
             let tx = conn.transaction()?;
             let n = write_row(&tx, &RowWrite::insert("approvals", row))?;
@@ -674,6 +700,11 @@ fn apply(conn: &mut Connection, cmd: WriteCmd) -> Result<usize, StoreError> {
         }
         WriteCmd::CreateJob(row) => {
             let tx = conn.transaction()?;
+            if let Some(target) = opt_text(&row, "target") {
+                if crate::machines::removed(&tx, target)? {
+                    return Err(crate::machines::MachineRefusal::Removed.into());
+                }
+            }
             let n = write_row(&tx, &RowWrite::insert("jobs", row))?;
             tx.commit()?;
             Ok(n)

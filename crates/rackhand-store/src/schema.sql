@@ -31,6 +31,8 @@ CREATE TABLE machines (
   state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'enrolled', 'revoked')),
   quarantine TEXT NOT NULL DEFAULT 'none'
     CHECK (quarantine IN ('none', 'pending', 'applying', 'active', 'releasing', 'failed')),
+  removed_at INTEGER, -- a removed machine keeps its row for its history (D235)
+  retired_endpoints TEXT NOT NULL DEFAULT '[]', -- JSON: probe endpoint ids that were cut off and never join again (D236)
   UNIQUE (site_id, name)
 );
 CREATE UNIQUE INDEX machines_probe_endpoint ON machines(probe_endpoint_id) WHERE probe_endpoint_id IS NOT NULL;
