@@ -462,7 +462,8 @@ struct Report {
 - **Errors.** `0x11` when the endpoint id isn't the one registered to `machine_id`; `0x12` (the probe keeps buffering
   and retries hourly); `0x13` (the probe stops and exits with code 3). The hub closes an open connection with `0x13`
   as soon as its endpoint id is cut off (removed, unenrolled, or a new join command, 7.3.12), not at the next connect
-  (D237).
+  (D237). When the hub can't be sure which connections a cut-off meant, it closes one whose endpoint id is no longer the
+  machine's with `0x11`: the probe then connects again, and admission answers a cut-off one with `0x13`.
 - **Reconnect.** Exponential backoff from 1 s to 60 s with jitter.
 - **Remote mode.** A probe enrolled with `mode = Remote` also accepts `rackhand/tunnel/1` connections from its pinned hub
   only, and splices each tunnel stream to `127.0.0.1:22` only (D60). A remote-mode probe at access level `monitor`

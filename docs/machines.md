@@ -202,9 +202,9 @@ A job that is running isn't stopped. On a remote-mode machine it fails, because 
 ## Removing a machine from the hub
 
 On the machine's page, choose **Remove**. It asks for a fresh code, unless the machine never joined. The machine
-leaves every list, its probe is cut off, its open incidents are resolved, and its name can be used again. Its jobs,
-incidents and audit entries stay, under the name with "(removed)" after it, and its page still opens from them. A
-removed machine can't be brought back; add it again as a new one.
+leaves every list, its probe is cut off, its open incidents are resolved, and its name can be used again. Its history
+stays: its incidents name it with "(removed)", its jobs and audit entries show its id, and its page stays at the same
+address. A removed machine can't be brought back; add it again as a new one.
 
 The hub refuses it, and says why, while:
 

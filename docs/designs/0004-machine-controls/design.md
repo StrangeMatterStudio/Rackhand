@@ -152,9 +152,9 @@ order: a join or an appliance form for a removed machine, and a level-change or 
 ## 6. Add from a site
 
 The site page's head gets the Overview's "Add a machine" button, for admins, on this hub's own site only: a peer's
-machines are added on the peer's hub. It opens `/add?add=machine&from=/sites/<name>`; `from` is taken only when it is
-exactly the local site's page, and Cancel and the page with the command lead back there. Anything else leads to the
-Add page, as today.
+machines are added on the peer's hub. An empty list there offers the same link. It opens
+`/add?add=machine&from=/sites/<name>`; `from` is taken only when it is exactly the local site's page, and Cancel and
+the page with the command lead back there. Anything else leads to the Add page, as today.
 
 ## 7. Where things go
 
@@ -209,3 +209,4 @@ update from Settings. Each is the maintainer's decision. 0.2.0 fits (new feature
 | 2026-12-31 | First draft |
 | 2026-12-31 | Checked against the code: a revoked machine that joins again gets the SSH test; removal and new commands are single store commands, and `CreateJob` refuses a removed target; a new command isn't refused during a job; `approved` approvals expire too; acceptance list and decisions added |
 | 2026-12-31 | Independent review: tokens expire at 0 and the store refuses late ones; retired endpoint ids are kept; the SSH test after a new join (restart, remote mode, rotated keys); the watch beside the session; a Proxmox host's guests; more refusals; the Windows installer's order. Approved by the owner |
+| 2026-12-31 | While building: an empty site list offers adding too (section 6). What else differs is in the plan's deviations |
