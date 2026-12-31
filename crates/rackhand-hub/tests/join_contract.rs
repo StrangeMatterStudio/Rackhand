@@ -616,6 +616,79 @@ async fn a_removed_machines_token_and_key_join_nothing() {
     joined(hub.join(&hub.client().await, machine_req(&token, Access::Monitor)).await);
 }
 
+/// D236: of all the commands a machine was ever given only the newest works, once, also for a hub that restarted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_command_ends_every_earlier_one() {
+    let hub = hub("newest").await;
+    let (id, first) = hub.add_machine("web1", Access::Monitor, &["db"]).await;
+    let id = id.to_string();
+    // never joined: no code is asked for, and nothing is cut off
+    let second = hub.registry.new_join_command(&id, false, "admin", now_ms()).await.unwrap();
+    assert_eq!(hub.query("SELECT state FROM machines"), ["pending"]);
+    let client = hub.client().await;
+    assert_eq!(error(hub.join(&client, machine_req(&first, Access::Monitor)).await), JoinError::Expired);
+    joined(hub.join(&client, machine_req(&second, Access::Monitor)).await);
+    assert_eq!(hub.query("SELECT roles FROM machines"), ["[\"db\"]"]);
+
+    let change =
+        hub.registry.level_change_token(id.parse().unwrap(), Access::Managed, "admin", now_ms()).await.unwrap();
+    let refused = hub.registry.new_join_command(&id, false, "admin", now_ms()).await.unwrap_err();
+    assert!(refused.to_string().contains("fresh code"), "{refused}");
+    assert_eq!(hub.registry.admission(alpn::PROBE, &client.id()), Admission::Allowed, "a refusal cuts nothing off");
+    let third = hub.registry.new_join_command(&id, true, "admin", now_ms()).await.unwrap();
+    let fourth = hub.registry.new_join_command(&id, true, "admin", now_ms()).await.unwrap();
+    let new = hub.client().await;
+    for (old, access) in [(&first, Access::Monitor), (&change, Access::Managed), (&third, Access::Monitor)] {
+        assert_eq!(error(hub.join(&new, machine_req(old, access)).await), JoinError::Expired);
+    }
+    assert_eq!(error(hub.join(&new, machine_req(&second, Access::Monitor)).await), JoinError::Used);
+    let restarted = Registry::load(hub.db.clone()).unwrap();
+    assert_eq!(restarted.admission(alpn::PROBE, &client.id()), Admission::Revoked);
+    joined(hub.join(&new, machine_req(&fourth, Access::Monitor)).await);
+    assert_eq!(hub.query("SELECT id || ' ' || state FROM machines"), [format!("{id} enrolled")]);
+    assert_eq!(error(hub.join(&hub.client().await, machine_req(&fourth, Access::Monitor)).await), JoinError::Used);
+}
+
+/// 7.3.12: `unenroll` leaves the machine listed; its key and the commands it still had are dead, and a new one brings it
+/// back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unenrolled_machine_comes_back_with_a_new_command_only() {
+    let hub = hub("unenrolled").await;
+    let (id, token) = hub.add_machine("web1", Access::Monitor, &[]).await;
+    let (old, new) = (hub.client().await, hub.client().await);
+    joined(hub.join(&old, machine_req(&token, Access::Monitor)).await);
+    let change = hub.registry.level_change_token(id, Access::Managed, "admin", now_ms()).await.unwrap();
+    assert!(hub.registry.revoke_machine(&id.to_string()).await.unwrap());
+    assert_eq!(error(hub.join(&new, machine_req(&change, Access::Managed)).await), JoinError::Expired);
+    assert_eq!(hub.query("SELECT retired_endpoints FROM machines"), [format!("[\"{}\"]", old.id())]);
+    let command = hub.registry.new_join_command(&id.to_string(), true, "admin", now_ms()).await.unwrap();
+    assert_eq!(error(hub.join(&old, machine_req(&command, Access::Monitor)).await), JoinError::KeyRetired);
+    joined(hub.join(&new, machine_req(&command, Access::Monitor)).await);
+    assert_eq!(hub.query("SELECT state FROM machines"), ["enrolled"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_appliance_and_a_removed_machine_take_no_new_command() {
+    let hub = hub("nocommand").await;
+    let add = rackhand_hub::registry::agentless::AddAppliance {
+        site_id: SITE_ID.into(),
+        name: "nas1".into(),
+        driver: "truenas".into(),
+        address: "https://192.0.2.30".into(),
+        fingerprint: None,
+        attach: None,
+    };
+    let (nas, _) = hub.registry.add_appliance(&add, "admin", now_ms()).await.unwrap();
+    let e = hub.registry.new_join_command(&nas, true, "admin", now_ms()).await.unwrap_err();
+    assert!(e.to_string().contains("no probe"), "{e}");
+    let (id, _) = hub.add_machine("web1", Access::Monitor, &[]).await;
+    hub.registry.remove_machine(&id.to_string(), false, now_ms()).await.unwrap();
+    let e = hub.registry.new_join_command(&id.to_string(), true, "admin", now_ms()).await.unwrap_err();
+    assert!(e.to_string().contains("removed"), "{e}");
+    let again = hub.registry.remove_machine(&id.to_string(), true, now_ms()).await.unwrap_err();
+    assert!(again.to_string().contains("removed"), "{again}");
+}
+
 /// `rackhand-probe enroll` against a hub that answers from a script.
 mod enroll {
     use std::path::{Path, PathBuf};

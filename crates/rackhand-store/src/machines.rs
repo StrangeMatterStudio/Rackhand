@@ -202,6 +202,15 @@ pub(crate) fn remove(conn: &mut Connection, cmd: &RemoveMachine) -> Result<usize
     Ok(1)
 }
 
+pub(crate) fn revoke(conn: &mut Connection, id: &str) -> Result<usize, StoreError> {
+    let tx = conn.transaction()?;
+    let machine = find(&tx, id)?;
+    cut_off(&tx, id, machine.endpoint.as_deref())?;
+    expire_tokens(&tx, id)?;
+    tx.commit()?;
+    Ok(1)
+}
+
 pub(crate) fn rejoin(conn: &mut Connection, cmd: RejoinMachine) -> Result<usize, StoreError> {
     let tx = conn.transaction()?;
     let machine = find(&tx, &cmd.id)?;

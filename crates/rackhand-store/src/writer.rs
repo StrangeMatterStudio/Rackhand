@@ -129,6 +129,8 @@ pub enum WriteCmd {
     RegistryChange(RegistryChange),
     RemoveMachine(crate::machines::RemoveMachine),
     RejoinMachine(crate::machines::RejoinMachine),
+    /// Cuts a machine off and ends its unused tokens; it stays listed, and a new join command brings it back.
+    RevokeMachine(String),
     /// A join token for a machine that must be enrolled when it is stored.
     MachineToken {
         machine_id: String,
@@ -207,6 +209,7 @@ impl WriteCmd {
             RegistryChange,
             RemoveMachine,
             RejoinMachine,
+            RevokeMachine,
             MachineToken,
             EnrollPending,
             PutPeerSummary,
@@ -603,6 +606,7 @@ fn apply(conn: &mut Connection, cmd: WriteCmd) -> Result<usize, StoreError> {
         }
         WriteCmd::RemoveMachine(cmd) => crate::machines::remove(conn, &cmd),
         WriteCmd::RejoinMachine(cmd) => crate::machines::rejoin(conn, cmd),
+        WriteCmd::RevokeMachine(id) => crate::machines::revoke(conn, &id),
         WriteCmd::MachineToken { machine_id, token } => crate::machines::token_for_enrolled(conn, &machine_id, token),
         WriteCmd::EnrollPending { machine_id, endpoint } => Ok(conn.execute(
             "UPDATE machines SET state = 'enrolled' WHERE id = ?1 AND state = 'pending' AND probe_endpoint_id IS ?2",
